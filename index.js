@@ -416,9 +416,12 @@ export class Store extends DurableObject {
   ownerQuizzes(owner) {
     return this.sql.exec("SELECT id,title,count,public,chanMsg,chanReq,status FROM quizzes WHERE owner=? ORDER BY created ASC", owner).toArray();
   }
+  dropQuizData(qid) {
+    for (const t of ["results", "omr", "qstats"]) this.sql.exec(`DELETE FROM ${t} WHERE qid=?`, qid);
+  }
   deleteAllQuizzes(owner) {
     const own = this.sql.exec("SELECT id, chanMsg FROM quizzes WHERE owner=?", owner).toArray();
-    for (const q of own) this.sql.exec("DELETE FROM results WHERE qid=?", q.id);
+    for (const q of own) this.dropQuizData(q.id);
     this.sql.exec("DELETE FROM quizzes WHERE owner=?", owner);
     return { n: own.length, posts: own.map((q) => q.chanMsg).filter(Boolean) };
   }
@@ -431,9 +434,12 @@ export class Store extends DurableObject {
   // Foydalanuvchining barcha ma'lumotlarini o'chirish; kanaldagi postlar ro'yxatini qaytaradi
   deleteUserData(uid) {
     const own = this.sql.exec("SELECT id, chanMsg FROM quizzes WHERE owner=?", uid).toArray();
-    for (const q of own) this.sql.exec("DELETE FROM results WHERE qid=?", q.id);
+    for (const q of own) this.dropQuizData(q.id);
     this.sql.exec("DELETE FROM quizzes WHERE owner=?", uid);
     this.sql.exec("DELETE FROM results WHERE uid=?", uid);
+    this.sql.exec("DELETE FROM omr WHERE owner=?", uid);
+    this.sql.exec("DELETE FROM review_done WHERE uid=?", uid);
+    this.sql.exec("DELETE FROM settings WHERE k=?", "brand:" + uid);
     this.sql.exec("DELETE FROM deliveries WHERE uid=?", uid);
     this.sql.exec("DELETE FROM review WHERE uid=?", uid);
     this.sql.exec("DELETE FROM users WHERE uid=?", uid);
@@ -445,7 +451,7 @@ export class Store extends DurableObject {
   adminDeleteQuiz(id) {
     const q = this.sql.exec("SELECT chanMsg FROM quizzes WHERE id=?", id).toArray()[0];
     this.sql.exec("DELETE FROM quizzes WHERE id=?", id);
-    this.sql.exec("DELETE FROM results WHERE qid=?", id);
+    this.dropQuizData(id);
     return q?.chanMsg || null;
   }
   ban(uid, name, reason) {
@@ -489,13 +495,13 @@ export class Store extends DurableObject {
   }
   searchQuizzes(owner, q) {
     return this.sql.exec(
-      "SELECT id,title,count,timer,description,public,chanMsg,chanReq,status FROM quizzes WHERE owner=? AND title LIKE ? ORDER BY created DESC LIMIT 200",
-      owner, `%${q}%`).toArray();
+      "SELECT id,title,count,timer,description,public,chanMsg,chanReq,status FROM quizzes WHERE owner=? AND title LIKE ? ESCAPE '\\' ORDER BY created DESC LIMIT 200",
+      owner, `%${String(q).replace(/[\\%_]/g, (c) => "\\" + c)}%`).toArray();
   }
   deleteQuiz(id, owner) {
     const n = this.sql.exec("SELECT id FROM quizzes WHERE id=? AND owner=?", id, owner).toArray().length;
     this.sql.exec("DELETE FROM quizzes WHERE id=? AND owner=?", id, owner);
-    if (n) { this.sql.exec("DELETE FROM results WHERE qid=?", id); this.sql.exec("DELETE FROM omr WHERE qid=?", id); }
+    if (n) this.dropQuizData(id);
     return n > 0;
   }
   // Har bir foydalanuvchining eng yaxshi natijasi saqlanadi (ko'proq to'g'ri, teng bo'lsa — tezroq)
@@ -884,8 +890,10 @@ export class Chat extends DurableObject {
     return this.sendHelp(); // rasm yuborilmasa — oddiy matn
   }
   isAuthor(from) {
+    // ADMIN_ID o'rnatilgan bo'lsa — faqat ID bo'yicha (username o'zgarsa, boshqa odam uni egallab admin bo'lib qolmasin)
+    if (this.env.ADMIN_ID) return String(from?.id) === String(this.env.ADMIN_ID);
     const a = authorOf(this.env).replace(/^@/, "").toLowerCase();
-    return (from?.username || "").toLowerCase() === a || (this.env.ADMIN_ID && String(from?.id) === String(this.env.ADMIN_ID));
+    return !!from?.username && from.username.toLowerCase() === a;
   }
   // ---------- Yo'riqnoma va namunalar ----------
   async samples() {
@@ -1026,6 +1034,7 @@ export class Chat extends DurableObject {
     const f = await this.tgx("getFile", { file_id: fileId });
     if (!f.ok) throw new Error("Faylni olib bo'lmadi (20 MB dan katta bo'lishi mumkin)");
     const r = await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${f.result.file_path}`);
+    if (!r.ok) throw new Error("Faylni yuklab bo'lmadi, qaytadan yuboring");
     return new Uint8Array(await r.arrayBuffer());
   }
   async sendFile(bytes, filename, caption, type = "application/octet-stream") {
@@ -1038,7 +1047,8 @@ export class Chat extends DurableObject {
   }
   async onToolInput(m) {
     const tool = await this.st.get("tool");
-    const T = TOOLS[tool.kind];
+    const T = TOOLS[tool?.kind];
+    if (!T) { await this.st.delete("tool"); return this.send("❗ Vosita muddati o'tgan. Qaytadan: /vositalar"); }
     const d = m.document;
     const name = d?.file_name || "rasm.jpg";
     const size = d?.file_size || m.photo?.at(-1)?.file_size || 0;
@@ -1520,7 +1530,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-10-19 · v10 (start rasmi)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-17 · v11 (xatolar tuzatildi)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
@@ -1643,10 +1653,11 @@ export class Chat extends DurableObject {
     await this.st.delete("src");
     await this.st.delete("book");
     try {
-      const f = await this.tgx("getFile", { file_id: doc.file_id });
-      const r = await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${f.result.file_path}`);
       // Fayl faqat xotirada o'qiladi va hech qayerga saqlanmaydi
-      const parsed = await parseFile(name, new Uint8Array(await r.arrayBuffer()));
+      let bytes;
+      try { bytes = await this.downloadTg(doc.file_id); }
+      catch (e) { return this.send(`❗ ${esc(e.message)}`); }
+      const parsed = await parseFile(name, bytes);
       if (!parsed.pairs.length && !parsed.mcq?.questions.length) {
         if (parsed.mcq?.missing) return this.send(`❗ ${parsed.mcq.missing} ta savol topildi, lekin to'g'ri javoblari ko'rsatilmagan.\nHar bir savol ostiga <code>Javob: B</code> kabi yozing yoki to'g'ri variant oldiga * qo'ying.`);
         return this.send(/\.pdf$/i.test(name)
@@ -2299,7 +2310,8 @@ export class Chat extends DurableObject {
         const res = await store.deleteUserData(uid);
         if (this.env.TESTS_CHANNEL)
           for (const mid of res.posts) await this.tgx("deleteMessage", { chat_id: this.env.TESTS_CHANNEL, message_id: mid });
-        for (const k of ["sess", "create", "edit", "retry", "reg", "awaitAd", "adDraft", "awaitMat", "pendingStart"]) await this.st.delete(k);
+        for (const k of ["sess", "create", "edit", "retry", "reg", "awaitAd", "adDraft", "awaitMat", "pendingStart", "src", "book", "manual",
+          "tool", "cpDraft", "awaitCpost", "awaitScan", "awaitBrand", "awaitSupport", "awaitDonate", "langStart"]) await this.st.delete(k);
         return this.edit(msgId, `✅ Ma'lumotlaringiz o'chirildi.\n🎲 O'chirilgan testlar: ${res.quizzes}\n\nBotdan yana foydalanishingiz mumkin — /start`);
       }
       if (val !== "no")
@@ -2986,11 +2998,11 @@ export class Chat extends DurableObject {
       const qs = quiz.questions || [];
       const scans = (await store.listScans(id, uid)).reverse();
       if (!scans.length) return this.send("Bu test bo'yicha hali varaq tekshirilmagan.", { reply_markup: kb([[btn("📷 Varaqni tekshirish", `sc:${id}`)]]) });
-      const avg = Math.round(scans.reduce((a, x) => a + x.ok / x.total, 0) / scans.length * 100);
+      const avg = Math.round(scans.reduce((a, x) => a + x.ok / Math.max(x.total, 1), 0) / scans.length * 100);
       const best = [...scans].sort((a, b) => b.ok - a.ok).slice(0, 10);
       const medals = ["🥇", "🥈", "🥉"];
       await this.send(`📋 <b>${esc(quiz.title)}</b> — ${scans.length} ta varaq · o'rtacha ${avg}%\n\n` +
-        best.map((x, i) => `${medals[i] || i + 1 + "."} ${x.student ? "№" + esc(x.student) + " " : ""}${esc(x.name || "")} — <b>${x.ok}/${x.total}</b> (${Math.round((x.ok / x.total) * 100)}%)`).join("\n"));
+        best.map((x, i) => `${medals[i] || i + 1 + "."} ${x.student ? "№" + esc(x.student) + " " : ""}${esc(x.name || "")} — <b>${x.ok}/${x.total}</b> (${Math.round((x.ok / Math.max(x.total, 1)) * 100)}%)`).join("\n"));
       return this.sendFile(new TextEncoder().encode(resultsCsv(qs, scans)), `${name} - natijalar.csv`,
         "📊 Excel jadvali: har bir o'quvchi va har bir savolga javobi. «*» — bir nechta javob belgilangan.", "text/csv");
     }
@@ -3022,7 +3034,7 @@ export class Chat extends DurableObject {
     const nm = (m.caption || "").trim().slice(0, 60);
     const scan = await store.addScan({ qid: quiz.id, owner: m.from.id, student: r.id, name: nm, answers: gr.ans, ok: gr.ok, total: gr.n });
     if (gr.stats.length) await store.addQStats(quiz.id, gr.stats);
-    const pct = Math.round((gr.ok / gr.n) * 100);
+    const pct = Math.round((gr.ok / Math.max(gr.n, 1)) * 100);
     const A = (a) => (a >= 0 ? LETTERS[a] : a === -2 ? "2+" : "—");
     const wrong = gr.ans.map((a, i) => (a === qs[i].correct ? null : `${i + 1}: ${A(a)}→${LETTERS[qs[i].correct]}`)).filter(Boolean);
     const blank = gr.ans.filter((a) => a === -1).length, multi = gr.ans.filter((a) => a === -2).length;
@@ -3182,7 +3194,9 @@ export class Chat extends DurableObject {
     const old = await this.st.get("sess");
     if (old) {
       // Tayyorgarlik bosqichida qolib ketgan eski sessiyani almashtiramiz
-      if (old.phase === "ready" && Date.now() - old.created > 30 * 60e3) await this.st.delete("sess");
+      // Pauzada qolib ketgan sessiya ham (30 daqiqadan keyin) almashtiriladi
+      const stale = Date.now() - (old.pausedAt || old.created) > 30 * 60e3;
+      if ((old.phase === "ready" || old.phase === "paused") && stale) await this.st.delete("sess");
       else return this.send("⏳ Bu chatda test davom etmoqda. To'xtatish: /stop");
     }
     const isGroup = chatType === "group" || chatType === "supergroup";
@@ -3263,7 +3277,8 @@ export class Chat extends DurableObject {
     if (sess.cur) {
       if (!sess.cur.answered.length) {
         sess.miss++;
-        if (!sess.isGroup) sess.wrong.push(sess.questions[sess.idx].pair);
+        const pq = sess.questions[sess.idx];
+        if (!sess.isGroup && pq?.pair) sess.wrong.push(pq.pair);
       } else sess.miss = 0;
       sess.cur = null;
       if (sess.miss >= 2 && !sess.stopped && sess.idx + 1 < sess.questions.length) {
@@ -3272,6 +3287,7 @@ export class Chat extends DurableObject {
           sess.note = "Hech kim javob bermagani uchun test to'xtatildi.";
         } else {
           sess.phase = "paused";
+          sess.pausedAt = Date.now();
           await this.st.put("sess", sess);
           return this.send("⏸ Siz javob bermaganingiz uchun test to'xtab turibdi.", { reply_markup: kb([[btn("▶️ Davom etish", "resume")]]) });
         }
@@ -3303,9 +3319,21 @@ export class Chat extends DurableObject {
     if (sess.timer) body.open_period = sess.timer;
     const r = await this.tgx("sendPoll", body);
     if (!r.ok) {
+      if (r.error_code === 429 && (sess.retries || 0) < 5) {
+        // Telegram "sekinroq" dedi — shu savolni biroz kutib qayta yuboramiz
+        sess.idx--;
+        sess.retries = (sess.retries || 0) + 1;
+        await this.st.put("sess", sess);
+        return this.st.setAlarm(Date.now() + ((r.parameters?.retry_after || 5) + 1) * 1000);
+      }
+      // Natijalar yo'qolmasin: shu paytgacha bo'lganini yakunlaymiz
+      sess.idx--;
+      sess.stopped = true;
+      sess.note = "Xatolik yuz berdi, test to'xtatildi" + (r.description ? `: ${esc(r.description.slice(0, 100))}` : ".");
       await this.st.delete("sess");
-      return this.send("⚠️ Xatolik yuz berdi, test to'xtatildi.");
+      return this.finish(sess);
     }
+    sess.retries = 0;
     sess.cur = { pid: r.result.poll.id, sent: Date.now(), answered: [] };
     sess.asked++;
     await this.st.put("sess", sess);
@@ -3325,9 +3353,9 @@ export class Chat extends DurableObject {
     const sc = (sess.scores[u.id] ??= { name, ok: 0, bad: 0, t: 0 });
     sc[ok ? "ok" : "bad"]++;
     sc.t += (Date.now() - sess.cur.sent) / 1000;
-    if (!sess.isGroup && !ok) sess.wrong.push(q.pair);
+    if (!sess.isGroup && !ok && q.pair) sess.wrong.push(q.pair);
     if (sess.isGroup) { const st = ((sess.qstat ??= {})[sess.idx] ??= [0, 0]); st[1]++; if (!ok) st[0]++; }
-    if (!sess.isGroup && ok) (sess.right ??= []).push(q.pair);
+    if (!sess.isGroup && ok && q.pair) (sess.right ??= []).push(q.pair);
     await this.st.put("sess", sess);
     if (!sess.isGroup) await this.st.setAlarm(Date.now() + 1000);
   }
@@ -3341,6 +3369,12 @@ export class Chat extends DurableObject {
       const m = await this.tgx("getChatMember", { chat_id: this.chatId, user_id: userId });
       if (!["administrator", "creator"].includes(m.result?.status))
         return this.send("Faqat testni boshlagan kishi yoki admin to'xtata oladi.");
+    }
+    if (sess.phase === "paused") {
+      // Pauzadagi testning shu paytgacha bo'lgan natijasi yo'qolmasin
+      await this.st.delete("sess");
+      await this.send("⏹ Test to'xtatildi.");
+      return this.finish(sess);
     }
     if (sess.phase !== "run") {
       await this.st.delete("sess");
@@ -3412,7 +3446,8 @@ export class Chat extends DurableObject {
       if (rows.length) await store.addQStats(s.qid, rows);
     }
     if (s.asked) {
-      const wrongQs0 = s.questions.filter((q) => s.wrong.some((w) => w[0] === q.pair[0] && w[1] === q.pair[1]));
+      const isWrong = (q) => q.pair && s.wrong.some((w) => w[0] === q.pair[0] && w[1] === q.pair[1]);
+      const wrongQs0 = s.questions.filter(isWrong);
       const rv = await store.reviewUpdate(+uid, wrongQs0, s.right || [], !!s.review, s.title.replace(/ — (xatolar|takrorlash)$/, ""));
       if (s.review) {
         text += `\n\n🧠 <b>Takrorlash natijasi:</b>` + (rv.mastered ? `\n✅ O'zlashtirildi: ${rv.mastered} ta so'z` : "") +
@@ -3421,9 +3456,10 @@ export class Chat extends DurableObject {
           `\n📋 Takrorlash ro'yxatingizda qoldi: ${rv.left} ta`;
       } else if (rv.added) text += `\n\n🧠 ${rv.added} ta so'z umumiy takrorlash ro'yxatingizga qo'shildi (jami ${rv.left} ta). Ertaga takrorlang: /takrorlash`;
     }
-    const rows = [[btn(s.review ? "🧠 Takrorlash ro'yxati" : "🔁 Qayta urinish", s.review ? "rvm" : `run:${s.qid}`)]];
-    if (s.wrong.length && !s.review) {
-      const wrongQs = s.questions.filter((q) => s.wrong.some((w) => w[0] === q.pair[0] && w[1] === q.pair[1]));
+    // "review" — bazada test emas: qayta urinish uchun takrorlash menyusiga qaytaramiz
+    const rows = [[s.review || s.qid === "review" ? btn("🧠 Takrorlash ro'yxati", "rvm") : btn("🔁 Qayta urinish", `run:${s.qid}`)]];
+    if (s.wrong.length && !s.review && s.qid !== "review") {
+      const wrongQs = s.questions.filter((q) => q.pair && s.wrong.some((w) => w[0] === q.pair[0] && w[1] === q.pair[1]));
       await this.st.put("retry", { qid: s.qid, title: s.title.replace(/ — xatolar$/, ""), timer: s.quizTimer, questions: wrongQs });
       text += "\n\n📝 <b>Takrorlash kerak:</b>\n" + s.wrong.slice(0, 30).map(([a, b]) => `• ${esc(a)} — ${esc(b)}`).join("\n");
       rows.unshift([btn(`🎯 Xatolarni qayta ishlash (${s.wrong.length})`, "retry")]);
@@ -3457,8 +3493,8 @@ async function onInline(iq, env) {
   const q = (iq.query || "").trim();
   let quizzes = [];
   const one = q && /^[A-Za-z0-9]{6,12}$/.test(q) ? await store.getQuiz(q) : null;
-  if (one) quizzes = [one];
-  else quizzes = await store.searchQuizzes(iq.from.id, q);
+  if (one && (one.status !== "pending" || one.owner === iq.from.id)) quizzes = [one];
+  else if (!one) quizzes = await store.searchQuizzes(iq.from.id, q);
   const me = await botName(env);
   const lang = detectLang(iq.from.language_code);
   const results = [];
@@ -3682,6 +3718,8 @@ export default {
     const url = new URL(req.url);
     if (!env.BOT_TOKEN) return new Response("BOT_TOKEN o'rnatilmagan", { status: 500 });
     if (url.pathname === "/setup") {
+      // SETUP_KEY o'rnatilgan bo'lsa: /setup?key=... — begona odam webhookni qayta ulab, kutilayotgan xabarlarni o'chira olmasin
+      if (env.SETUP_KEY && url.searchParams.get("key") !== env.SETUP_KEY) return new Response("forbidden", { status: 403 });
       const r = await tg(env, "setWebhook", {
         url: `${url.origin}/webhook`,
         secret_token: await webhookSecret(env),
