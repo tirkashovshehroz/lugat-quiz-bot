@@ -148,7 +148,14 @@ const EXACT = {
 
 // ---- Matn ichidagi bo'laklar (uzunlari birinchi) ----
 const LIT = [
-  // Yordam (/start)
+  // /start rasmi ostidagi matn
+  ["📚 <b>LingoUP bot</b> — faylingizni testga aylantiradi!", "📚 <b>LingoUP bot</b> — превращает ваш файл в тест!", "📚 <b>LingoUP bot</b> — turns your file into a quiz!", "📚 <b>LingoUP bot</b> — dosyanızı teste dönüştürür!"],
+  ["📎 <b>Fayl yuboring</b> — PDF, Word, Excel yoki .txt", "📎 <b>Отправьте файл</b> — PDF, Word, Excel или .txt", "📎 <b>Send a file</b> — PDF, Word, Excel or .txt", "📎 <b>Dosya gönderin</b> — PDF, Word, Excel veya .txt"],
+  ["⚙️ <b>Sozlang</b> — savollar soni va vaqtini tanlang", "⚙️ <b>Настройте</b> — выберите количество вопросов и время", "⚙️ <b>Set it up</b> — choose the number of questions and the timer", "⚙️ <b>Ayarlayın</b> — soru sayısını ve süreyi seçin"],
+  ["✅ <b>Test tayyor</b> — o'zingiz yeching yoki guruhda o'tkazing", "✅ <b>Тест готов</b> — решайте сами или проводите в группе", "✅ <b>Quiz ready</b> — solve it yourself or run it in a group", "✅ <b>Test hazır</b> — kendiniz çözün veya grupta yapın"],
+  ["👇 <b>Boshlash uchun faylni shu yerga yuboring</b>", "👇 <b>Чтобы начать, отправьте файл сюда</b>", "👇 <b>To start, send your file here</b>", "👇 <b>Başlamak için dosyayı buraya gönderin</b>"],
+  ["Barcha buyruqlar: /help", "Все команды: /help", "All commands: /help", "Tüm komutlar: /help"],
+  // Yordam (/help)
   ["Fayl yuboring — bot undan tayyor test tuzib beradi.", "Отправьте файл — бот сделает из него готовый тест.", "Send a file — the bot turns it into a ready quiz.", "Bir dosya gönderin — bot ondan hazır bir test oluşturur."],
   ["1️⃣ Faylni yuboring (PDF, Word, Excel, .txt)", "1️⃣ Отправьте файл (PDF, Word, Excel, .txt)", "1️⃣ Send a file (PDF, Word, Excel, .txt)", "1️⃣ Dosyayı gönderin (PDF, Word, Excel, .txt)"],
   ["2️⃣ Bo'lim va savollar sonini tanlang", "2️⃣ Выберите раздел и количество вопросов", "2️⃣ Choose a section and the number of questions", "2️⃣ Bölümü ve soru sayısını seçin"],

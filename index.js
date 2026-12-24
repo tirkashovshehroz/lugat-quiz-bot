@@ -800,9 +800,13 @@ export class Chat extends DurableObject {
   sendHelp() {
     return this.send(HELP + `\n\n👨‍🏫 Muallif: ${esc(authorOf(this.env))}`, { reply_markup: MAIN_KB });
   }
-  // /start: matn o'rniga botni tushuntiruvchi rasm (birinchi marta yuklanadi, keyin file_id orqali tez yuboriladi)
+  // /start: rasm (imkoniyatlar) + qisqa matn (3 qadam). Rasm birinchi marta yuklanadi, keyin file_id orqali tez yuboriladi
   async sendStart() {
-    const caption = "📚 <b>LingoUP bot</b> — fayl yuboring, test tayyor!\n\nPastdagi menyudan kerakli bo'limni tanlang yoki faylni shu yerga yuboring.\n" +
+    const caption = "📚 <b>LingoUP bot</b> — faylingizni testga aylantiradi!\n\n" +
+      "📎 <b>Fayl yuboring</b> — PDF, Word, Excel yoki .txt\n" +
+      "⚙️ <b>Sozlang</b> — savollar soni va vaqtini tanlang\n" +
+      "✅ <b>Test tayyor</b> — o'zingiz yeching yoki guruhda o'tkazing\n\n" +
+      "👇 <b>Boshlash uchun faylni shu yerga yuboring</b>\n" +
       `Barcha buyruqlar: /help\n\n👨‍🏫 Muallif: ${esc(authorOf(this.env))}`;
     const store = this.store(), key = "startImg:" + START_IMG_VER;
     const fid = await store.getSetting(key);
