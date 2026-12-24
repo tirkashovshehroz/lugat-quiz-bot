@@ -248,6 +248,29 @@ export function buildQuestions(pairs, count, direction, allPairs = pairs, keepOr
   return out;
 }
 
+// Kitobdan avtomatik test: har bir darsda har bir so'zga bitta savol, noto'g'ri variantlar shu darsdan olinadi.
+// Ma'nosi ustma-ust tushadigan so'zlar (bölüm / ünite — bo'lim) bitta savolda variant bo'lib chiqmaydi.
+export function bookQuestions(part, lesson, direction) {
+  const mean = (t) => t.toLowerCase().split(/[,;/]/).map((x) => x.trim()).filter(Boolean);
+  const pool = lesson.map(([w, t]) => ({ w: w.slice(0, 100), t: t.slice(0, 100), m: mean(t) }));
+  return part.map(([word, tr]) => {
+    const d = direction === "mix" ? (Math.random() < 0.5 ? "fwd" : "rev") : direction;
+    const key = d === "fwd" ? "t" : "w";
+    const a = (d === "fwd" ? tr : word).slice(0, 100), m = mean(tr), wl = word.slice(0, 100).toLowerCase();
+    const seen = new Set([a.toLowerCase()]), opts = [a];
+    const from = Math.floor(Math.random() * pool.length);
+    // Tasodifiy tanlash; topilmasa — ketma-ket qidiramiz
+    for (let i = 0; i < 60 + pool.length && opts.length < 4; i++) {
+      const p = pool[i < 60 ? Math.floor(Math.random() * pool.length) : (from + i) % pool.length];
+      if (p.w.toLowerCase() === wl || seen.has(p[key].toLowerCase()) || p.m.some((x) => m.includes(x))) continue;
+      seen.add(p[key].toLowerCase());
+      opts.push(p[key]);
+    }
+    shuffle(opts);
+    return { q: (d === "fwd" ? word : tr).slice(0, 280), opts, correct: opts.indexOf(a), pair: [word, tr], exp: `${word} — ${tr}`.slice(0, EXP_MAX) };
+  }).filter((q) => q.opts.length > 1);
+}
+
 // Har bir o'tkazishda aralashtirish sozlamasiga ko'ra tayyorlash
 function prepare(questions, mode = "all") {
   let qs = questions.map((q) => ({ ...q, opts: [...q.opts] }));
@@ -316,6 +339,34 @@ export class Store extends DurableObject {
       id, q.owner, q.title, JSON.stringify(q.pairs), q.questions.length, q.direction, q.timer, Date.now(),
       q.description || "", q.shuffle || "all", JSON.stringify(q.questions), MODES[q.mode] ? q.mode : "quiz");
     return id;
+  }
+  // Bitta darsning barcha qismlarini birdaniga saqlash (yo hammasi, yo hech biri). Ro'yxatda tartib buzilmasin — vaqtlari ketma-ket
+  saveSeries(list) {
+    const last = this.sql.exec("SELECT MAX(created) AS t FROM quizzes WHERE owner=?", list[0].owner).toArray()[0].t || 0;
+    const base = Math.max(Date.now(), last + 1);
+    return this.ctx.storage.transactionSync(() => list.map((q, k) => {
+      const id = this.saveQuiz(q);
+      this.sql.exec("UPDATE quizzes SET created=? WHERE id=?", base + k, id);
+      return id;
+    }));
+  }
+  findByTitle(owner, titles) {
+    for (const t of titles) {
+      const r = this.sql.exec("SELECT id FROM quizzes WHERE owner=? AND title=? ORDER BY created DESC LIMIT 1", owner, t).toArray()[0];
+      if (r) return this.getQuiz(r.id);
+    }
+    return null;
+  }
+  existingTitles(owner, titles) {
+    const have = new Set(this.sql.exec("SELECT title FROM quizzes WHERE owner=?", owner).toArray().map((r) => r.title));
+    return titles.filter((t) => have.has(t));
+  }
+  // Berilgan nomdagi testlarni «Muallif testlari»da ko'rsatish (kanalga post qilinmaydi)
+  publishTitles(owner, titles) {
+    const want = new Set(titles);
+    const rows = this.sql.exec("SELECT id,title FROM quizzes WHERE owner=? AND public=0", owner).toArray().filter((r) => want.has(r.title));
+    for (const r of rows) this.setPublic(r.id, true);
+    return rows.length;
   }
   getQuiz(id) {
     const r = this.sql.exec("SELECT * FROM quizzes WHERE id=?", id).toArray()[0];
@@ -1364,7 +1415,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v14 (belgilab o'chirish)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v15 (kitobdan avtomatik testlar)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
@@ -1576,8 +1627,86 @@ export class Chat extends DurableObject {
     });
     const total = uniqWords(b.all).length;
     rows.push([btn(`📚 Butun kitob (${total})`, "bk:all")]);
+    // Muallifga: butun kitobni bir bosishda testlarga bo'lish. Har bir daraja alohida saqlanadi — fayllarni ketma-ket tashlasa ham adashmaydi
+    if (levels.length === 1 && this.isAuthor(this.from)) {
+      await this.st.put("book:" + levels[0], b);
+      rows.unshift([btn("⚡ Hamma darsdan avtomatik test tuzish", `bka:${levels[0]}`)]);
+    }
     const text = `📚 <b>${esc(b.title)}</b>\n📖 ${total} ta so'z, ${b.lessons.length} ta dars.\n\nQaysi darajadan test tuzamiz?`;
     return editId ? this.edit(editId, text, { reply_markup: kb(rows) }) : this.send(text, { reply_markup: kb(rows) });
+  }
+
+  // ---------- Butun kitobdan avtomatik testlar (faqat muallif) ----------
+  // Sozlamalar shu kitob seriyasining eng quyi tayyor darajasidan olinadi (odatda A1 testlaridan)
+  async bookPlan(lv, uid) {
+    const b = await this.st.get("book:" + lv);
+    if (!b) return null;
+    const LV = ["A1", "A2", "B1", "B2", "C1", "C2"];
+    const base = (t, l) => (t.includes(lv) ? t.replace(lv, l) : `${t} ${l}`);
+    const like = await this.store().findByTitle(uid, LV.filter((l) => l !== lv).map((l) => `${base(b.title, l)} 1-dars (1-qism)`));
+    const set = { size: 40, timer: 10, shuffle: "all", mode: "quiz", direction: "fwd", rnd: false, like: null };
+    if (like) {
+      const p = like.pairs || [];
+      let up = 0;
+      for (let i = 1; i < p.length; i++) if (p[i - 1][0].localeCompare(p[i][0], "tr") <= 0) up++;
+      Object.assign(set, { size: like.questions?.length || like.count || 40, timer: like.timer, shuffle: SHUFFLE[like.shuffle] ? like.shuffle : "all",
+        mode: MODES[like.mode] ? like.mode : "quiz", direction: DIRS[like.direction] ? like.direction : "fwd",
+        rnd: p.length > 9 && up < (p.length - 1) * 0.75, like: like.title }); // so'zlari alifbo tartibida bo'lmasa — aralashtirib bo'lingan
+    }
+    const lessons = b.lessons.map((l, i) => {
+      const words = uniqWords(b.all.filter((p) => p[3] === i));
+      const title = `${base(b.title, lv)} ${l.name.split(" ")[1]}`;
+      const sizes = splitSizes(words.length, set.size);
+      return { title, words, sizes, titles: sizes.map((_, j) => `${title} (${j + 1}-qism)`.slice(0, 100)) };
+    }).filter((l) => l.words.length >= 4);
+    return { lv, set, lessons, total: lessons.reduce((a, l) => a + l.sizes.length, 0) };
+  }
+  async bookAuto(kind, lv, uid, msgId) {
+    const store = this.store();
+    const plan = await this.bookPlan(lv, uid);
+    if (!plan) return this.edit(msgId, "❗ Bu fayl eskirgan. Faylni qayta yuboring.");
+    const { set, lessons, total } = plan;
+    const all = lessons.flatMap((l) => l.titles);
+    if (kind === "bkp") {
+      const n = await store.publishTitles(uid, all);
+      await this.st.delete("book:" + lv);
+      return this.edit(msgId, `🌐 <b>${lv}</b>: ${n} ta test «Muallif testlari»da hammaga ochildi. Kanalga post qilinmadi.`);
+    }
+    if (kind === "bka") {
+      const words = lessons.reduce((a, l) => a + l.words.length, 0);
+      return this.edit(msgId, `⚡ <b>${lv}</b> — ${lessons.length} ta dars, ${words} ta so'zdan <b>${total} ta test</b> tuziladi.\n\n` +
+        lessons.map((l) => `• ${esc(l.title)} — ${l.words.length} so'z, ${l.sizes.length} qism`).join("\n") +
+        `\n\n${set.like ? `⚙️ Sozlamalar «${esc(set.like)}» testidan olindi:` : "⚙️ Sozlamalar (o'xshash test topilmadi, odatdagisi):"}\n` +
+        `✂️ ${set.size} tadan, ${set.rnd ? "aralashtirib" : "fayldagi tartibda"}\n🧩 ${MODES[set.mode]}\n${timeLine(set)}\n🔤 ${DIRS[set.direction]}\n🔀 ${SHUFFLE[set.shuffle]}` +
+        "\n\nTestlar avval faqat sizga ko'rinadi.",
+        { reply_markup: kb([[btn(`✅ ${total} ta testni tuzish`, `bkg:${lv}`)], [btn("⬅️ Bekor qilish", "bk:back")]]) });
+    }
+    // bkg: dars-ma-dars tuziladi. Uzilib qolsa — qayta bosilganda tayyor darslar o'tkazib yuboriladi
+    if (this.bookBusy) return;
+    this.bookBusy = true;
+    let made = 0, skipped = 0;
+    try {
+      const have = new Set(await store.existingTitles(uid, all));
+      for (const [k, l] of lessons.entries()) {
+        if (l.titles.some((t) => have.has(t))) { skipped++; continue; }
+        await this.edit(msgId, `⏳ <b>${lv}</b>: ${k + 1}/${lessons.length}-dars tuzilmoqda… (${made} ta test tayyor)`);
+        const words = set.rnd ? shuffle([...l.words]) : l.words;
+        let pos = 0;
+        const list = l.sizes.map((n, j) => {
+          const part = words.slice(pos, pos += n);
+          return { owner: uid, title: l.titles[j], description: "", pairs: part, direction: set.direction, timer: set.timer, shuffle: set.shuffle,
+            mode: set.mode, questions: bookQuestions(part, l.words, set.direction) };
+        });
+        made += (await store.saveSeries(list)).length;
+      }
+    } catch (e) {
+      console.log("Kitob xatosi", e);
+      return this.edit(msgId, `❗ <b>${lv}</b>: xatolik bo'ldi, ${made} ta test tayyor. Davom ettirish uchun bosing — tayyor darslar qayta tuzilmaydi.`,
+        { reply_markup: kb([[btn("🔄 Davom ettirish", `bkg:${lv}`)]]) });
+    } finally { this.bookBusy = false; }
+    return this.edit(msgId, `✅ <b>${lv}</b>: ${made} ta test tuzildi.` + (skipped ? `\nℹ️ ${skipped} ta darsning testlari avvaldan bor edi — tegilmadi.` : "") +
+      "\n\n🔒 Hozircha faqat sizga ko'rinadi. Bir nechtasini «📚 Testlarim»da ochib tekshiring, so'ng hammaga oching.",
+      { reply_markup: kb([[btn("🌐 Hammaga ochish (kanalga postsiz)", `bkp:${lv}`)]]) });
   }
 
   // Tanlangan darajadagi darslar
@@ -2287,6 +2416,11 @@ export class Chat extends DurableObject {
       return this.showCard(await store.getQuiz(quiz.id), uid, msgId);
     }
 
+    if (kind === "bka" || kind === "bkg" || kind === "bkp") {
+      if (!this.isAuthor(cq.from)) return answer("Faqat muallif uchun", true);
+      await answer();
+      return this.bookAuto(kind, val, uid, msgId);
+    }
     if (kind === "lv" || kind === "ls" || kind === "bk") {
       const b = await this.st.get("book");
       if (!b) return answer("Faylni qayta yuboring", true);
