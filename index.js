@@ -359,16 +359,14 @@ export class Store extends DurableObject {
     }
     return null;
   }
-  existingTitles(owner, titles) {
-    const have = new Set(this.sql.exec("SELECT title FROM quizzes WHERE owner=?", owner).toArray().map((r) => r.title));
-    return titles.filter((t) => have.has(t));
+  // Shu darslarning tayyor testlari (nechtadan bo'linganidan qat'i nazar): «… 1-dars» yoki «… 1-dars (3-qism)»
+  seriesTests(owner, lessons) {
+    const want = new Set(lessons), base = (t) => t.replace(/ \(\d+-qism\)$/, "");
+    return this.sql.exec("SELECT id,title,public,chanMsg FROM quizzes WHERE owner=? AND status='ok' ORDER BY created", owner).toArray()
+      .filter((r) => want.has(base(r.title))).map((r) => ({ ...r, lesson: base(r.title) }));
   }
-  // Berilgan nomdagi testlarni «Muallif testlari»da ko'rsatish (kanalga post qilinmaydi)
-  publishTitles(owner, titles) {
-    const want = new Set(titles);
-    const rows = this.sql.exec("SELECT id,title FROM quizzes WHERE owner=? AND public=0", owner).toArray().filter((r) => want.has(r.title));
-    for (const r of rows) this.setPublic(r.id, true);
-    return rows.length;
+  publishMany(ids, owner) {
+    for (const id of ids) this.sql.exec("UPDATE quizzes SET public=1 WHERE id=? AND owner=?", id, owner);
   }
   getQuiz(id) {
     const r = this.sql.exec("SELECT * FROM quizzes WHERE id=?", id).toArray()[0];
@@ -792,6 +790,20 @@ async function cardContent(env, quiz, { owner = false, takers = null, author = f
   if (author) rows.push([btn(quiz.public ? "🔒 Hammadan yashirish" : "🌐 Hammaga ko'rsatish", `pub:${quiz.id}`)]);
   else if (owner && quiz.status !== "pending") rows.push([btn(quiz.chanMsg ? "🔕 Kanaldan olib tashlash" : quiz.chanReq ? "↩️ So'rovni bekor qilish" : "📢 Kanalga joylash", `chan:${quiz.id}`)]);
   return { text, reply_markup: kb(rows) };
+}
+
+async function channelPost(env, quiz, who) {
+  const ch = env.TESTS_CHANNEL;
+  if (!ch) return;
+  const me = await botName(env);
+  let text = `🎲 <b>${esc(quiz.title)}</b>\n`;
+  if (quiz.description) text += `<i>${esc(quiz.description)}</i>\n`;
+  text += `\n🧩 ${MODES[quiz.mode] || MODES.quiz}\n🖊 ${quiz.questions?.length || quiz.count} ta savol\n${timeLine(quiz)}\n${who}`;
+  const r = await tg(env, "sendMessage", { chat_id: ch, text, parse_mode: "HTML",
+    reply_markup: kb([[{ text: "▶️ Testni boshlash", url: `https://t.me/${me}?start=${quiz.id}` }],
+      ...(isSheet(quiz) ? [] : [[{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${quiz.id}` }]])]) });
+  if (r.ok) await env.STORE.get(env.STORE.idFromName("db")).setChanMsg(quiz.id, r.result.message_id);
+  return r;
 }
 
 // ---------------- Har bir chat uchun alohida obyekt ----------------
@@ -1418,6 +1430,7 @@ export class Chat extends DurableObject {
           return isPrivate ? this.myTests(m.from.id) : null;
         case "cancel":
           await this.st.delete("tool");
+          await this.st.delete("awaitBook");
           await this.st.delete("awaitSupport");
           await this.st.delete("awaitReply");
           await this.st.delete("manual");
@@ -1431,7 +1444,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v16 (test va ro'yxatlar alohida oynada)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v17 (avtomatik testlarda tanlov va kanalga chiqarish)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
@@ -1462,6 +1475,13 @@ export class Chat extends DurableObject {
     if (!text) return;
 
     // Tahrirlash uchun matn kutilmoqda
+    const ab = await this.st.get("awaitBook");
+    if (ab && this.isAuthor(m.from)) {
+      const n = /^\d{1,4}$/.test(text.trim()) ? +text.trim() : 0;
+      if (n < 5 || n > 500) return this.send("❗ 5 dan 500 gacha son yozing, masalan: 35\nBekor qilish: /cancel");
+      const r = await this.send("⏳");
+      return this.bookAuto("bkz", `${ab.lv}:${n}`, m.from.id, r.result?.message_id);
+    }
     const ed = await this.st.get("edit");
     if (ed) return this.onEditText(ed, text, m.from.id, m.from);
 
@@ -1551,6 +1571,7 @@ export class Chat extends DurableObject {
     // Yangi fayl kelganda oldingi saqlangan fayl darhol o'chiriladi
     await this.st.delete("src");
     await this.st.delete("book");
+    await this.st.delete("awaitBook");
     try {
       // Fayl faqat xotirada o'qiladi va hech qayerga saqlanmaydi
       let bytes;
@@ -1643,10 +1664,16 @@ export class Chat extends DurableObject {
     });
     const total = uniqWords(b.all).length;
     rows.push([btn(`📚 Butun kitob (${total})`, "bk:all")]);
-    // Muallifga: butun kitobni bir bosishda testlarga bo'lish. Har bir daraja alohida saqlanadi — fayllarni ketma-ket tashlasa ham adashmaydi
-    if (levels.length === 1 && this.isAuthor(this.from)) {
-      await this.st.put("book:" + levels[0], b);
-      rows.unshift([btn("⚡ Hamma darsdan avtomatik test tuzish", `bka:${levels[0]}`)]);
+    // Muallifga: kitobni avtomatik testlarga bo'lish. Har bir daraja alohida saqlanadi — fayllarni ketma-ket tashlasa ham adashmaydi
+    if (this.isAuthor(this.from)) {
+      const idx = await this.bookLevels();
+      if (!editId) for (const lv of levels) {
+        await this.st.put("book:" + lv, { ...b, all: b.all.filter((p) => b.lessons[p[3]]?.level === lv) });
+        await this.st.delete("bookSet:" + lv);
+        idx[lv] = { title: b.title, at: Date.now() };
+      }
+      await this.st.put("bookIdx", idx);
+      rows.unshift([btn("⚡ Avtomatik testlar tuzish", Object.keys(idx).length > 1 ? "bka:pick" : `bka:${levels[0]}`)]);
     }
     const text = `📚 <b>${esc(b.title)}</b>\n📖 ${total} ta so'z, ${b.lessons.length} ta dars.\n\nQaysi darajadan test tuzamiz?`;
     return editId ? this.edit(editId, text, { reply_markup: kb(rows) }) : this.send(text, { reply_markup: kb(rows) });
@@ -1654,9 +1681,17 @@ export class Chat extends DurableObject {
 
   // ---------- Butun kitobdan avtomatik testlar (faqat muallif) ----------
   // Sozlamalar shu kitob seriyasining eng quyi tayyor darajasidan olinadi (odatda A1 testlaridan)
+  // Yuborilgan kitoblar 24 soat saqlanadi
+  async bookLevels() {
+    const idx = (await this.st.get("bookIdx")) || {};
+    for (const lv of Object.keys(idx)) if (Date.now() - idx[lv].at > DAY) { delete idx[lv]; await this.st.delete("book:" + lv); await this.st.delete("bookSet:" + lv); }
+    return idx;
+  }
+  // Tanlovlar («bookSet:A2»): off — olinmaydigan darslar, size — har testda nechta savol (0 — butun dars bitta test), timer
   async bookPlan(lv, uid) {
     const b = await this.st.get("book:" + lv);
     if (!b) return null;
+    const my = (await this.st.get("bookSet:" + lv)) || { off: [] };
     const LV = ["A1", "A2", "B1", "B2", "C1", "C2"];
     const base = (t, l) => (t.includes(lv) ? t.replace(lv, l) : `${t} ${l}`);
     const like = await this.store().findByTitle(uid, LV.filter((l) => l !== lv).map((l) => `${base(b.title, l)} 1-dars (1-qism)`));
@@ -1669,43 +1704,110 @@ export class Chat extends DurableObject {
         mode: MODES[like.mode] ? like.mode : "quiz", direction: DIRS[like.direction] ? like.direction : "fwd",
         rnd: p.length > 9 && up < (p.length - 1) * 0.75, like: like.title }); // so'zlari alifbo tartibida bo'lmasa — aralashtirib bo'lingan
     }
-    const lessons = b.lessons.map((l, i) => {
+    const usual = set.size;
+    if (my.size != null) set.size = my.size;
+    if (my.timer != null) set.timer = my.timer;
+    const every = b.lessons.map((l, i) => {
+      if (l.level !== lv) return null;
       const words = uniqWords(b.all.filter((p) => p[3] === i));
-      const title = `${base(b.title, lv)} ${l.name.split(" ")[1]}`;
-      const sizes = splitSizes(words.length, set.size);
-      return { title, words, sizes, titles: sizes.map((_, j) => `${title} (${j + 1}-qism)`.slice(0, 100)) };
-    }).filter((l) => l.words.length >= 4);
-    return { lv, set, lessons, total: lessons.reduce((a, l) => a + l.sizes.length, 0) };
+      const name = l.name.split(" ")[1], title = `${base(b.title, lv)} ${name}`.slice(0, 88);
+      const sizes = set.size ? splitSizes(words.length, set.size) : [words.length];
+      return { i, name, title, words, sizes, on: !my.off.includes(i), titles: set.size ? sizes.map((_, j) => `${title} (${j + 1}-qism)`) : [title] };
+    }).filter((l) => l && l.words.length >= 4);
+    const lessons = every.filter((l) => l.on);
+    return { lv, my, set, usual, every, lessons, total: lessons.reduce((a, l) => a + l.sizes.length, 0) };
   }
-  async bookAuto(kind, lv, uid, msgId) {
+  // Tayyor testlarni ochish: kanalga chiqarish-chiqarmaslik har safar so'raladi
+  publishRows(lv, tests) {
+    const post = this.env.TESTS_CHANNEL ? tests.filter((t) => !t.chanMsg).length : 0, hidden = tests.filter((t) => !t.public).length;
+    return [
+      post ? [btn(`📢 ${hidden ? "Hammaga ochish va kanalga chiqarish" : "Kanalga ham chiqarish"} (${post})`, `bkp:${lv}:1`)] : [],
+      hidden ? [btn(`🌐 Faqat botda ochish, kanalga chiqarmaslik (${hidden})`, `bkp:${lv}:0`)] : [],
+      hidden ? [btn("🔒 Hozircha faqat menda qolsin", `bkp:${lv}:no`)] : [],
+    ];
+  }
+  async bookAuto(kind, val, uid, msgId) {
     const store = this.store();
-    const plan = await this.bookPlan(lv, uid);
-    if (!plan) return this.edit(msgId, "❗ Bu fayl eskirgan. Faylni qayta yuboring.");
-    const { set, lessons, total } = plan;
-    const all = lessons.flatMap((l) => l.titles);
-    if (kind === "bkp") {
-      const n = await store.publishTitles(uid, all);
-      await this.st.delete("book:" + lv);
-      return this.edit(msgId, `🌐 <b>${lv}</b>: ${n} ta test «Muallif testlari»da hammaga ochildi. Kanalga post qilinmadi.`);
+    const [lv, a] = val.split(":");
+    await this.st.delete("awaitBook");
+    if (lv === "pick") {
+      const idx = await this.bookLevels(), ls = Object.keys(idx).sort();
+      if (!ls.length) return this.edit(msgId, "❗ Bu fayl eskirgan. Faylni qayta yuboring.");
+      return this.edit(msgId, "⚡ <b>Avtomatik testlar</b>\n\n1️⃣ Qaysi daraja bo'yicha tuzamiz?",
+        { reply_markup: kb([...ls.map((l) => [btn(`📘 ${l} — ${idx[l].title}`.slice(0, 60), `bka:${l}`)]), [btn("⬅️ Orqaga", "bk:back")]]) });
     }
-    if (kind === "bka") {
-      const words = lessons.reduce((a, l) => a + l.words.length, 0);
-      return this.edit(msgId, `⚡ <b>${lv}</b> — ${lessons.length} ta dars, ${words} ta so'zdan <b>${total} ta test</b> tuziladi.\n\n` +
-        lessons.map((l) => `• ${esc(l.title)} — ${l.words.length} so'z, ${l.sizes.length} qism`).join("\n") +
-        `\n\n${set.like ? `⚙️ Sozlamalar «${esc(set.like)}» testidan olindi:` : "⚙️ Sozlamalar (o'xshash test topilmadi, odatdagisi):"}\n` +
-        `✂️ ${set.size} tadan, ${set.rnd ? "aralashtirib" : "fayldagi tartibda"}\n🧩 ${MODES[set.mode]}\n${timeLine(set)}\n🔤 ${DIRS[set.direction]}\n🔀 ${SHUFFLE[set.shuffle]}` +
-        "\n\nTestlar avval faqat sizga ko'rinadi.",
-        { reply_markup: kb([[btn(`✅ ${total} ta testni tuzish`, `bkg:${lv}`)], [btn("⬅️ Bekor qilish", "bk:back")]]) });
+    let plan = await this.bookPlan(lv, uid);
+    if (!plan) return this.edit(msgId, "❗ Bu fayl eskirgan. Faylni qayta yuboring.");
+    const keep = async (patch) => { await this.st.put("bookSet:" + lv, { ...plan.my, ...patch }); plan = await this.bookPlan(lv, uid); };
+    if (kind === "bkd" && a !== undefined) {
+      const off = plan.my.off, all = plan.every.map((l) => l.i);
+      await keep({ off: a === "all" ? (off.length ? [] : all) : off.includes(+a) ? off.filter((x) => x !== +a) : [...off, +a] });
+    }
+    if (kind === "bkz" && a !== undefined && a !== "own") await keep({ size: Math.max(0, parseInt(a, 10) || 0) });
+    if (kind === "bkt" && a !== undefined) await keep({ timer: Math.max(0, parseInt(a, 10) || 0) });
+    const { set, every, lessons, total } = plan;
+    // 2: darslar
+    if (kind === "bka" || kind === "bkd") {
+      const rows = [];
+      for (let k = 0; k < every.length; k += 2)
+        rows.push(every.slice(k, k + 2).map((l) => btn(`${l.on ? "✅" : "⬜"} ${l.name} (${l.words.length})`, `bkd:${lv}:${l.i}`)));
+      rows.push([btn(plan.my.off.length ? "✅ Hammasini belgilash" : "⬜ Hammasini olib tashlash", `bkd:${lv}:all`)]);
+      if (lessons.length) rows.push([btn(`Davom etish (${lessons.length} ta dars) ➡️`, `bkz:${lv}`)]);
+      rows.push([btn("⬅️ Orqaga", Object.keys(await this.bookLevels()).length > 1 ? "bka:pick" : "bk:back")]);
+      return this.edit(msgId, `⚡ <b>${lv}</b> — qaysi darslardan test tuzamiz?\n\nBosib belgilang. Qavsda darsdagi so'zlar soni.\nTanlandi: <b>${lessons.length}</b> ta dars`, { reply_markup: kb(rows) });
+    }
+    if (!lessons.length) return this.edit(msgId, "❗ Hech qaysi dars tanlanmagan.", { reply_markup: kb([[btn("⬅️ Darslar", `bkd:${lv}`)]]) });
+    // 3: nechtadan
+    if (kind === "bkz" && a === undefined) {
+      const count = (n) => lessons.reduce((x, l) => x + splitSizes(l.words.length, n).length, 0);
+      const list = [...new Set([10, 20, 25, 30, 40, 50, 100, plan.usual])].sort((x, y) => x - y);
+      const cells = list.map((n) => btn(`${n} tadan → ${count(n)} test${set.like && n === plan.usual ? " ⭐" : ""}`, `bkz:${lv}:${n}`)), rows = [];
+      for (let k = 0; k < cells.length; k += 2) rows.push(cells.slice(k, k + 2));
+      rows.push([btn(`📚 Har bir dars bitta test → ${lessons.length} test`, `bkz:${lv}:0`)], [btn("✏️ Boshqa son", `bkz:${lv}:own`)], [btn("⬅️ Darslar", `bkd:${lv}`)]);
+      return this.edit(msgId, `✂️ <b>${lv}</b>, ${lessons.length} ta dars — har bir testda nechta savol bo'lsin?` + (set.like ? `\n\n⭐ — «${esc(set.like)}» testidagidek` : ""), { reply_markup: kb(rows) });
+    }
+    if (kind === "bkz" && a === "own") {
+      await this.st.put("awaitBook", { lv, msgId });
+      return this.edit(msgId, `✏️ <b>${lv}</b>: har bir testda nechta savol bo'lsin? Sonini yozing (5 dan 500 gacha), masalan: 35`, { reply_markup: kb([[btn("⬅️ Orqaga", `bkz:${lv}`)]]) });
+    }
+    if (kind === "bkt" && a === undefined) {
+      const list = [...(isSheet(set) ? TOTALS : TIMERS), 0], rows = [];
+      for (let k = 0; k < list.length; k += 3) rows.push(list.slice(k, k + 3).map((t) => btn(isSheet(set) ? totalLabel(t) : timerLabel(t), `bkt:${lv}:${t}`)));
+      return this.edit(msgId, isSheet(set) ? "⏱ Butun test uchun umumiy vaqt:" : "⏱ Har bir savol uchun vaqt:", { reply_markup: kb([...rows, [btn("⬅️ Orqaga", `bkv:${lv}`)]]) });
+    }
+    const ready = await store.seriesTests(uid, lessons.map((l) => l.title)), have = new Set(ready.map((t) => t.lesson));
+    if (kind === "bkp") {
+      if (a === "no") return this.edit(msgId, `🔒 <b>${lv}</b>: testlar faqat sizda qoldi. Keyin ochish uchun shu tugmani bosing.`, { reply_markup: kb([[btn("🌐 Ochish usulini tanlash", `bkp:${lv}`)]]) });
+      if (!ready.length) return this.edit(msgId, `ℹ️ <b>${lv}</b>: tanlangan darslarda tayyor test yo'q.`);
+      if (a === "1" || a === "0") {
+        const hidden = ready.filter((t) => !t.public), post = ready.filter((t) => !t.chanMsg);
+        await store.publishMany(hidden.map((t) => t.id), uid);
+        if (a === "1" && post.length) return this.postMany(post.map((t) => t.id), msgId, `<b>${lv}</b>: `);
+        return this.edit(msgId, `🌐 <b>${lv}</b>: ${ready.length} ta test «Muallif testlari»da hammaga ochiq. Kanalga post qilinmadi.`, { reply_markup: kb(this.publishRows(lv, ready.map((t) => ({ ...t, public: 1 })))) });
+      }
+      const rows = this.publishRows(lv, ready);
+      return this.edit(msgId, `📢 <b>${lv}</b>: ${ready.length} ta tayyor test.\n\n` + (rows.some((r) => r.length) ? "Ularni qanday ochamiz?" : "✅ Hammasi ochiq va kanalda."), { reply_markup: kb(rows) });
+    }
+    // 4: tekshirish va tasdiqlash
+    if (kind !== "bkg") {
+      const todo = lessons.filter((l) => !have.has(l.title)), n = todo.reduce((x, l) => x + l.sizes.length, 0);
+      const words = todo.reduce((x, l) => x + l.words.length, 0);
+      const text = (n ? `⚡ <b>${lv}</b> — ${todo.length} ta dars, ${words} ta so'zdan <b>${n} ta test</b> tuziladi.\n\n` +
+        todo.map((l) => `• ${esc(l.title)} — ${l.words.length} so'z, ${l.sizes.length} ta test`).join("\n") : `ℹ️ <b>${lv}</b>: tanlangan darslarning testlari allaqachon tuzilgan (${ready.length} ta).`) +
+        (have.size ? `\n\n⚠️ ${have.size} ta darsning testlari avvaldan bor — ularga tegilmaydi. Boshqacha bo'lmoqchi bo'lsangiz, avval eskilarini «📚 Testlarim»dan o'chiring.` : "") +
+        (n ? `\n\n⚙️ <b>Sozlamalar</b>\n✂️ ${set.size ? `${set.size} tadan` : "har bir dars bitta test"}, ${set.rnd ? "aralashtirib" : "fayldagi tartibda"}\n🧩 ${MODES[set.mode]}\n${timeLine(set)}\n🔤 ${DIRS[set.direction]}\n🔀 ${SHUFFLE[set.shuffle]}` +
+          "\n\nTestlar avval faqat sizga ko'rinadi, kanalga chiqarishni keyin so'rayman." : "");
+      return this.edit(msgId, text, { reply_markup: kb([n ? [btn(`✅ ${n} ta testni tuzish`, `bkg:${lv}`)] : [], n ? [btn("✂️ Nechtadan", `bkz:${lv}`), btn("⏱ Vaqt", `bkt:${lv}`)] : [],
+        ...(n ? [] : this.publishRows(lv, ready)), [btn("📖 Darslarni o'zgartirish", `bkd:${lv}`)]]) });
     }
     // bkg: dars-ma-dars tuziladi. Uzilib qolsa — qayta bosilganda tayyor darslar o'tkazib yuboriladi
     if (this.bookBusy) return;
     this.bookBusy = true;
     let made = 0, skipped = 0;
     try {
-      const have = new Set(await store.existingTitles(uid, all));
       for (const [k, l] of lessons.entries()) {
-        if (l.titles.some((t) => have.has(t))) { skipped++; continue; }
-        await this.edit(msgId, `⏳ <b>${lv}</b>: ${k + 1}/${lessons.length}-dars tuzilmoqda… (${made} ta test tayyor)`);
+        if (have.has(l.title)) { skipped++; continue; }
+        await this.edit(msgId, `⏳ <b>${lv}</b>: ${l.name} tuzilmoqda, ${k + 1}/${lessons.length} (${made} ta test tayyor)`);
         const words = set.rnd ? shuffle([...l.words]) : l.words;
         let pos = 0;
         const list = l.sizes.map((n, j) => {
@@ -1720,11 +1822,16 @@ export class Chat extends DurableObject {
       return this.edit(msgId, `❗ <b>${lv}</b>: xatolik bo'ldi, ${made} ta test tayyor. Davom ettirish uchun bosing — tayyor darslar qayta tuzilmaydi.`,
         { reply_markup: kb([[btn("🔄 Davom ettirish", `bkg:${lv}`)]]) });
     } finally { this.bookBusy = false; }
+    const rows = this.publishRows(lv, await store.seriesTests(uid, lessons.map((l) => l.title)));
     return this.edit(msgId, `✅ <b>${lv}</b>: ${made} ta test tuzildi.` + (skipped ? `\nℹ️ ${skipped} ta darsning testlari avvaldan bor edi — tegilmadi.` : "") +
-      "\n\n🔒 Hozircha faqat sizga ko'rinadi. Bir nechtasini «📚 Testlarim»da ochib tekshiring, so'ng hammaga oching.",
-      { reply_markup: kb([[btn("🌐 Hammaga ochish (kanalga postsiz)", `bkp:${lv}`)]]) });
+      "\n\n🔒 Hozircha faqat sizga ko'rinadi. Bir nechtasini «📚 Testlarim»da ochib tekshiring.\n\n<b>Keyin qanday ochamiz?</b>", { reply_markup: kb(rows) });
   }
-
+  // Ko'p testni kanalga navbat bilan chiqarish (Telegram daqiqasiga taxminan 20 ta postga ruxsat beradi)
+  async postMany(ids, msgId, head = "") {
+    const n = await this.env.CASTER.get(this.env.CASTER.idFromName("chan")).chanAdd(ids, this.chatId, msgId);
+    return this.edit(msgId, `📢 ${head}${n} ta test kanalga navbat bilan chiqarilmoqda. Taxminan ${Math.max(1, Math.ceil(n * 3.2 / 60))} daqiqa ketadi, tugagach xabar beraman.`,
+      { reply_markup: kb([[btn("⏹ To'xtatish", "bkx")]]) });
+  }
   // Tanlangan darajadagi darslar
   async lessonMenu(lv, editId) {
     const b = await this.st.get("book");
@@ -1960,23 +2067,9 @@ export class Chat extends DurableObject {
   }
 
   // Yangi testni testlar kanaliga joylash
-  async postToChannel(quiz, from) {
-    const ch = this.env.TESTS_CHANNEL;
-    if (!ch) return;
-    const me = await botName(this.env);
-    const n = quiz.questions?.length || quiz.count;
-    const byAuthor = this.isAuthor(from);
-    const who = byAuthor ? "⭐ Muallif testi" : `👤 Tuzuvchi: ${esc([from.first_name, from.last_name].filter(Boolean).join(" ") || "obunachi")}`;
-    let text = `🎲 <b>${esc(quiz.title)}</b>\n`;
-    if (quiz.description) text += `<i>${esc(quiz.description)}</i>\n`;
-    text += `\n🧩 ${MODES[quiz.mode] || MODES.quiz}\n🖊 ${n} ta savol\n${timeLine(quiz)}\n${who}`;
-    const r = await this.tgx("sendMessage", { chat_id: ch, text, parse_mode: "HTML",
-      reply_markup: kb([[{ text: "▶️ Testni boshlash", url: `https://t.me/${me}?start=${quiz.id}` }],
-        ...(isSheet(quiz) ? [] : [[{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${quiz.id}` }]])]) });
-    if (r.ok) await this.store().setChanMsg(quiz.id, r.result.message_id);
-    return r;
+  postToChannel(quiz, from) {
+    return channelPost(this.env, quiz, this.isAuthor(from) ? "⭐ Muallif testi" : `👤 Tuzuvchi: ${esc([from.first_name, from.last_name].filter(Boolean).join(" ") || "obunachi")}`);
   }
-
   async myTests(owner, page = 0, editId) {
     const PER = LIST_PER;
     const store = this.store();
@@ -2364,7 +2457,8 @@ export class Chat extends DurableObject {
         if (this.env.TESTS_CHANNEL)
           for (const mid of res.posts) await this.tgx("deleteMessage", { chat_id: this.env.TESTS_CHANNEL, message_id: mid });
         for (const k of ["sess", "create", "edit", "retry", "reg", "awaitAd", "adDraft", "awaitMat", "pendingStart", "src", "book", "manual",
-          "tool", "cpDraft", "awaitCpost", "awaitScan", "awaitBrand", "awaitSupport", "awaitDonate", "langStart", "sheetLast"]) await this.st.delete(k);
+          "tool", "cpDraft", "awaitCpost", "awaitScan", "awaitBrand", "awaitSupport", "awaitDonate", "langStart", "sheetLast", "bookIdx", "awaitBook",
+          ...["A1", "A2", "B1", "B2", "C1", "C2"].flatMap((l) => ["book:" + l, "bookSet:" + l])]) await this.st.delete(k);
         return this.edit(msgId, `✅ Ma'lumotlaringiz o'chirildi.\n🎲 O'chirilgan testlar: ${res.quizzes}\n\nBotdan yana foydalanishingiz mumkin — /start`);
       }
       if (val !== "no")
@@ -2440,9 +2534,10 @@ export class Chat extends DurableObject {
       return this.showCard(await store.getQuiz(quiz.id), uid, msgId);
     }
 
-    if (kind === "bka" || kind === "bkg" || kind === "bkp") {
+    if (["bka", "bkd", "bkz", "bkt", "bkv", "bkg", "bkp", "bkx"].includes(kind)) {
       if (!this.isAuthor(cq.from)) return answer("Faqat muallif uchun", true);
       await answer();
+      if (kind === "bkx") return this.env.CASTER.get(this.env.CASTER.idFromName("chan")).chanStop();
       return this.bookAuto(kind, val, uid, msgId);
     }
     if (kind === "lv" || kind === "ls" || kind === "bk") {
@@ -2645,7 +2740,7 @@ export class Chat extends DurableObject {
       const author = this.isAuthor(cq.from);
       const all = (await store.ownerQuizzes(uid)).filter((q) => q.status !== "pending");
       const pub = val === "pub";
-      const todo = all.filter((q) => author ? (pub ? !q.public : q.public || q.chanMsg) : (pub ? !q.chanMsg && !q.chanReq : q.chanMsg || q.chanReq));
+      const todo = all.filter((q) => author ? (pub ? !q.public || !q.chanMsg : q.public || q.chanMsg) : (pub ? !q.chanMsg && !q.chanReq : q.chanMsg || q.chanReq));
       if (!todo.length) return this.edit(msgId, pub ? "ℹ️ Hamma testlaringiz allaqachon kanalda" + (author ? "." : " yoki so'rov yuborilgan.") : "ℹ️ Kanalda testingiz yo'q.",
         { reply_markup: kb([[btn("⬅️ Testlarim", "mypg:0")]]) });
       if (kind === "mbulk") {
@@ -2655,6 +2750,10 @@ export class Chat extends DurableObject {
       }
       const ch = this.env.TESTS_CHANNEL;
       let done = 0, stopped = false;
+      if (author && pub && ch) {
+        await store.publishMany(todo.map((q) => q.id), uid);
+        return this.postMany(todo.map((q) => q.id), msgId);
+      }
       if (author && pub) {
         for (const q of todo) {
           const quiz = await store.getQuiz(q.id);
@@ -4015,7 +4114,48 @@ export class Caster extends DurableObject {
     const t = await this.store().nextExpiry();
     if (t) await this.st.setAlarm(Math.max(Date.now() + 1000, t));
   }
+  // ---- Testlarni kanalga navbat bilan chiqarish: "chan" nomli alohida nusxada ishlaydi, reklama navbatiga xalaqit bermaydi ----
+  async chanAdd(ids, admin, msgId) {
+    const j = (await this.st.get("chan")) || { ids: [], ok: 0, fail: 0 };
+    j.ids = [...new Set([...j.ids, ...ids])];
+    Object.assign(j, { admin, msgId });
+    await this.st.put("chan", j);
+    await this.st.put("isChan", 1);
+    if (!(await this.st.getAlarm())) await this.st.setAlarm(Date.now() + 300);
+    return j.ids.length;
+  }
+  async chanEnd(j, text) {
+    await this.st.delete("chan");
+    if (j.msgId) await tg(this.env, "editMessageReplyMarkup", { chat_id: j.admin, message_id: j.msgId, reply_markup: { inline_keyboard: [] } });
+    await this.notify(j.admin, text);
+  }
+  async chanStop() {
+    const j = await this.st.get("chan");
+    if (j) await this.chanEnd(j, `⏹ To'xtatildi. Kanalga ${j.ok} ta test chiqdi, ${j.ids.length} tasi qoldi. Davom ettirish: «📚 Testlarim» → «💬 Chatda ko'rish» → «📢 Hammasini kanalga chiqarish».`);
+  }
+  async chanTick(j) {
+    const quiz = await this.store().getQuiz(j.ids[0]);
+    let r = null;
+    if (quiz && quiz.public && !quiz.chanMsg) r = await channelPost(this.env, quiz, "⭐ Muallif testi");
+    if (r?.error_code === 429) return this.st.setAlarm(Date.now() + ((r.parameters?.retry_after || 10) + 1) * 1000);
+    if (r && !r.ok && (r.error_code === 403 || /chat not found|not enough rights|need administrator/i.test(r.description || "")))
+      return this.chanEnd(j, `❗ Kanalga yozib bo'lmadi: <code>${esc(r.description || "")}</code>\nBot kanalda admin ekanini va «Xabar joylash» huquqini tekshiring. ${j.ids.length} ta test qoldi.`);
+    // Shu orada «To'xtatish» bosilgan yoki yangi testlar qo'shilgan bo'lishi mumkin
+    const now = await this.st.get("chan");
+    if (!now) return;
+    now.ids = now.ids.filter((x) => x !== j.ids[0]);
+    if (r) r.ok ? now.ok++ : now.fail++;
+    if (!now.ids.length) return this.chanEnd(now, `✅ Kanalga ${now.ok} ta test chiqarildi.` + (now.fail ? `\n⚠️ ${now.fail} tasi chiqmadi.` : ""));
+    await this.st.put("chan", now);
+    await this.st.setAlarm(Date.now() + (r ? 3100 : 50));
+  }
   async alarm() {
+    const chan = await this.st.get("chan");
+    if (chan) {
+      try { return await this.chanTick(chan); }
+      catch (e) { console.log("Kanal navbati xatosi", e?.stack || String(e)); return this.st.setAlarm(Date.now() + 15000); }
+    }
+    if (await this.st.get("isChan")) return; // bu nusxa reklama ishlariga aralashmaydi
     try {
       await this.work();
     } catch (e) {
