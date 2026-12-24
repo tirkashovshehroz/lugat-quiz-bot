@@ -135,6 +135,16 @@ async function botName(env) {
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const btn = (text, data) => ({ text, callback_data: data });
 const kb = (rows) => ({ inline_keyboard: rows.filter((r) => r.length) });
+// Testlar ro'yxati: bir sahifada nechta va sahifalash tugmalari (⏮ boshiga, ⏭ oxiriga)
+const LIST_PER = 20;
+const pageNav = (kind, page, pages) => {
+  const nav = [];
+  if (page > 1) nav.push(btn("⏮", `${kind}:0`));
+  if (page > 0) nav.push(btn("⬅️ Oldingi", `${kind}:${page - 1}`));
+  if (page < pages - 1) nav.push(btn("Keyingi ➡️", `${kind}:${page + 1}`));
+  if (page < pages - 2) nav.push(btn("⏭", `${kind}:${pages - 1}`));
+  return nav;
+};
 const shuffle = (a) => {
   for (let i = a.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -434,6 +444,23 @@ export class Store extends DurableObject {
     if (n) this.dropQuizData(id);
     return n > 0;
   }
+  // Belgilangan testlar (faqat egasiniki): tasdiqlash oynasi uchun nomlari
+  ownTitles(ids, owner) {
+    const own = new Map(this.sql.exec("SELECT id,title FROM quizzes WHERE owner=?", owner).toArray().map((r) => [r.id, r.title]));
+    return ids.filter((id) => own.has(id)).map((id) => own.get(id));
+  }
+  // Belgilangan testlarni natijalari bilan o'chirish (birovning testi tegilmaydi); kanal postlari qaytariladi
+  deleteQuizzes(ids, owner) {
+    let n = 0;
+    const posts = [];
+    for (const id of new Set(ids)) {
+      const q = this.sql.exec("SELECT chanMsg FROM quizzes WHERE id=? AND owner=?", id, owner).toArray()[0];
+      if (!q || !this.deleteQuiz(id, owner)) continue;
+      n++;
+      if (q.chanMsg) posts.push(q.chanMsg);
+    }
+    return { n, posts };
+  }
   // Har bir foydalanuvchining eng yaxshi natijasi saqlanadi (ko'proq to'g'ri, teng bo'lsa — tezroq)
   addResult(qid, uid, name, ok, total, secs) {
     const before = this.sql.exec("SELECT ok, secs FROM results WHERE qid=? AND uid=?", qid, uid).toArray()[0];
@@ -692,7 +719,7 @@ async function cardContent(env, quiz, { owner = false, takers = null, author = f
     isSheet(quiz) ? [] : [{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${quiz.id}` }],
     [{ text: "🔗 Testni ulashish", switch_inline_query: quiz.id }],
   ];
-  if (owner) rows.push([btn("✏️ Tahrirlash", `edit:${quiz.id}`), btn("📊 Statistika", `stat:${quiz.id}`)]);
+  if (owner) rows.push([btn("✏️ Tahrirlash", `edit:${quiz.id}`), btn("🗑 O'chirish", `del:${quiz.id}`)], [btn("📊 Statistika", `stat:${quiz.id}`)]);
   if (owner && quiz.mode === "exam" && !quiz.reveal) rows.push([btn("🔓 To'g'ri javoblarni ochish", `rvl:${quiz.id}`)]);
   if (owner && quiz.status !== "pending" && quiz.mode !== "exam") rows.push([btn("🗳 Kanalda so'rovnoma qilish", `cp:${quiz.id}`)]);
   // EvalBee uslubidagi imkoniyatlar: titul, yuklab olish, varaqni tekshirish
@@ -1337,7 +1364,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v13 (yangi yo'riqnoma)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v14 (belgilab o'chirish)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
@@ -1775,13 +1802,11 @@ export class Chat extends DurableObject {
     const aid = +((await store.getSetting("authorId")) || 0);
     const total = aid ? await store.countByOwner(aid) : 0;
     if (!total) return this.send("🗂 Muallif testlari hali joylanmagan. Tez orada qo'shiladi!");
-    const per = 10, pages = Math.ceil(total / per);
+    const per = LIST_PER, pages = Math.ceil(total / per);
     page = Math.min(Math.max(0, page), pages - 1);
     const rows = (await store.catalog(aid, page * per, per)).map((r) => [btn(`🎲 ${r.title} · ${r.count} savol`, `open:${r.id}`)]);
-    const nav = [];
-    if (page > 0) nav.push(btn("⬅️ Oldingi", `cat:${page - 1}`));
-    if (page < pages - 1) nav.push(btn("Keyingi ➡️", `cat:${page + 1}`));
-    rows.push(nav);
+    rows.push(pageNav("cat", page, pages));
+    if (this.from?.id === aid) rows.push([btn("☑️ Belgilab o'chirish", "msel:0")]);
     const text = `🗂 <b>Muallif testlari</b> (${total} ta)${pages > 1 ? ` — ${page + 1}/${pages}-sahifa` : ""}\n\nTestni tanlang:`;
     return editId ? this.edit(editId, text, { reply_markup: kb(rows) }) : this.send(text, { reply_markup: kb(rows) });
   }
@@ -1805,7 +1830,7 @@ export class Chat extends DurableObject {
   }
 
   async myTests(owner, page = 0, editId) {
-    const PER = 10;
+    const PER = LIST_PER;
     const store = this.store();
     const total = await store.countQuizzes(owner);
     if (!total) {
@@ -1820,22 +1845,78 @@ export class Chat extends DurableObject {
     for (const r of rows) {
       const live = author ? r.public : r.chanMsg;
       const mark = r.status === "pending" ? "⏳" : live ? "📢" : r.chanReq ? "🕓" : "🎲";
-      kbRows.push([btn(`${mark} ${r.title} · ${r.count} savol`.slice(0, 64), `open:${r.id}`)]);
-      const act = r.status === "pending" ? null
-        : author ? btn(r.public ? "🔒 Kanaldan yashirish" : "📢 Kanalga chiqarish", `pub:${r.id}:${page}`)
-        : btn(r.chanMsg ? "🔕 Kanaldan olib tashlash" : r.chanReq ? "↩️ So'rovni bekor qilish" : "📢 Kanalga chiqarish", `chan:${r.id}:${page}`);
-      kbRows.push(act ? [act, btn("📄", `om:${r.id}`), btn("🗑", `mdel:${r.id}:${page}`)] : [btn("🗑 O'chirish", `mdel:${r.id}:${page}`)]);
+      kbRows.push([btn(`${mark} ${r.title} · ${r.count} savol`, `open:${r.id}`)]);
     }
-    const nav = [];
-    if (page > 0) nav.push(btn("⬅️ Oldingi", `mypg:${page - 1}`));
-    if (page < pages - 1) nav.push(btn("Keyingi ➡️", `mypg:${page + 1}`));
-    if (nav.length) kbRows.push(nav);
+    kbRows.push(pageNav("mypg", page, pages), [btn("☑️ Belgilab o'chirish", `msel:${page}`)]);
     kbRows.push([btn(author ? "📢 Hammasini kanalga chiqarish" : "📢 Hammasini kanalga so'rash", "mbulk:pub"), btn(author ? "🔒 Hammasini yashirish" : "🔕 Hammasini kanaldan olish", "mbulk:hide")]);
     kbRows.push([btn(`🗑 Hammasini o'chirish (${total})`, "mdall")]);
     const text = `📚 <b>Sizning testlaringiz</b> (${total} ta)` + (pages > 1 ? ` — ${page + 1}/${pages}-sahifa` : "") +
-      "\n\nTestni ochish uchun nomini bosing. Ostidagi tugmalar: 📢 kanalga chiqarish / yashirish, 📄 titul va varaq, 🗑 o'chirish." +
+      "\n\nTestni ochish, tahrirlash yoki o'chirish uchun nomini bosing.\nBir nechtasini birdaniga o'chirish: «☑️ Belgilab o'chirish»." +
       `\n<i>📢 — kanalda${this.isAuthor(this.from) ? " (hammaga ochiq)" : ""}${this.isAuthor(this.from) ? "" : " · 🕓 — muallif tasdig'ini kutmoqda"} · 🎲 — faqat sizda</i>`;
     return editId ? this.edit(editId, text, { reply_markup: kb(kbRows) }) : this.send(text, { reply_markup: kb(kbRows) });
+  }
+
+  // ---------- Testlarni belgilab o'chirish ----------
+  // Belgilar ro'yxat xabariga bog'langan ({msgId, ids}) va sahifalar orasida saqlanadi
+  async selected(msgId) {
+    const s = await this.st.get("sel");
+    return s?.msgId === msgId ? s.ids : [];
+  }
+  async selectList(owner, page, msgId) {
+    const store = this.store();
+    const total = await store.countQuizzes(owner);
+    if (!total) return this.myTests(owner, 0, msgId);
+    const pages = Math.ceil(total / LIST_PER);
+    page = Math.min(Math.max(0, page), pages - 1);
+    const list = await store.listQuizzes(owner, page * LIST_PER, LIST_PER);
+    const ids = new Set(await this.selected(msgId));
+    const rows = list.map((r) => [btn(`${ids.has(r.id) ? "✅" : "⬜"} ${r.title} · ${r.count} savol`, `mst:${r.id}:${page}`)]);
+    rows.push(pageNav("msel", page, pages));
+    rows.push([btn(list.every((r) => ids.has(r.id)) ? "⬜ Sahifadagi belgilarni olish" : "✅ Sahifadagi hammasini belgilash", `msa:${page}`)]);
+    if (ids.size) rows.push([btn(`🗑 Belgilanganlarni o'chirish (${ids.size})`, `msd:${page}`)]);
+    rows.push([btn("⬅️ Testlarim", `mypg:${page}`)]);
+    return this.edit(msgId, `☑️ <b>Belgilab o'chirish</b>${pages > 1 ? ` — ${page + 1}/${pages}-sahifa` : ""}\n\n` +
+      `O'chirmoqchi bo'lgan testlaringizni bosib belgilang. Boshqa sahifaga o'tsangiz ham belgilar saqlanadi.\n\nBelgilandi: <b>${ids.size}</b>`,
+      { reply_markup: kb(rows) });
+  }
+  async onSelect(kind, val, msgId, uid, answer) {
+    const store = this.store();
+    if (kind === "msel") { await answer(); return this.selectList(uid, +val || 0, msgId); }
+    if (kind === "mst") {
+      const [id, pg] = val.split(":");
+      const ids = await this.selected(msgId);
+      await this.st.put("sel", { msgId, ids: ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id] });
+      await answer();
+      return this.selectList(uid, +pg || 0, msgId);
+    }
+    if (kind === "msa") {
+      const page = +val || 0;
+      const list = (await store.listQuizzes(uid, page * LIST_PER, LIST_PER)).map((r) => r.id);
+      const ids = await this.selected(msgId);
+      const all = list.every((id) => ids.includes(id));
+      await this.st.put("sel", { msgId, ids: all ? ids.filter((id) => !list.includes(id)) : [...new Set([...ids, ...list])] });
+      await answer();
+      return this.selectList(uid, page, msgId);
+    }
+    const ids = await this.selected(msgId);
+    if (kind === "msd") {
+      const titles = ids.length ? await store.ownTitles(ids, uid) : [];
+      if (!titles.length) { await answer("Avval testlarni belgilang", true); return this.selectList(uid, +val || 0, msgId); }
+      await answer();
+      return this.edit(msgId, `⚠️ <b>Belgilangan ${titles.length} ta test</b> o'chirilsinmi?\n\n` +
+        titles.slice(0, 20).map((t, i) => `${i + 1}. ${esc(t)}`).join("\n") + (titles.length > 20 ? `\n… va yana ${titles.length - 20} ta` : "") +
+        "\n\nNatijalar va testlar kanalidagi postlar ham o'chadi. Buni qaytarib bo'lmaydi.",
+        { reply_markup: kb([[btn("🗑 Ha, o'chirish", "msdok"), btn("⬅️ Yo'q", `msel:${+val || 0}`)]]) });
+    }
+    // msdok: belgilar avval tozalanadi — tugma ikki marta bosilsa ham qayta ishlamaydi
+    if (!ids.length) { await answer("Avval testlarni belgilang", true); return this.myTests(uid, 0, msgId); }
+    await this.st.delete("sel");
+    const res = await store.deleteQuizzes(ids, uid);
+    if (this.env.TESTS_CHANNEL)
+      for (let i = 0; i < res.posts.length; i += 100)
+        await this.tgx("deleteMessages", { chat_id: this.env.TESTS_CHANNEL, message_ids: res.posts.slice(i, i + 100) });
+    await answer(`🗑 ${res.n} ta test o'chirildi.`);
+    return this.myTests(uid, 0, msgId);
   }
 
   // ---------- O'qituvchi hisoboti ----------
@@ -2384,7 +2465,8 @@ export class Chat extends DurableObject {
     }
 
     // Testlarim: ro'yxatdan o'chirish
-    if (kind === "mypg") { await answer(); return this.myTests(uid, +val || 0, msgId); }
+    if (["msel", "mst", "msa", "msd", "msdok"].includes(kind)) return this.onSelect(kind, val, msgId, uid, answer);
+    if (kind === "mypg") { await this.st.delete("sel"); await answer(); return this.myTests(uid, +val || 0, msgId); }
     if (kind === "mdel" || kind === "mdelok") {
       const [id, pg] = val.split(":");
       const quiz = await store.getQuiz(id);

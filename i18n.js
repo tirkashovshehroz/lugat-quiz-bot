@@ -100,6 +100,10 @@ const EXACT = {
   "📢 Kanalga chiqarish": ["📢 Опубликовать в канале", "📢 Post to channel", "📢 Kanalda yayınla"],
   "🔒 Kanaldan yashirish": ["🔒 Скрыть из канала", "🔒 Hide from channel", "🔒 Kanaldan gizle"],
   "🗑 O'chirish": ["🗑 Удалить", "🗑 Delete", "🗑 Sil"],
+  "☑️ Belgilab o'chirish": ["☑️ Выбрать и удалить", "☑️ Select and delete", "☑️ Seçerek sil"],
+  "✅ Sahifadagi hammasini belgilash": ["✅ Выбрать всё на странице", "✅ Select all on this page", "✅ Sayfadakilerin hepsini seç"],
+  "⬜ Sahifadagi belgilarni olish": ["⬜ Снять выбор на странице", "⬜ Unselect this page", "⬜ Sayfadaki seçimi kaldır"],
+  "Avval testlarni belgilang": ["Сначала выберите тесты", "Select quizzes first", "Önce testleri seçin"],
   "📢 Hammasini kanalga chiqarish": ["📢 Опубликовать все", "📢 Post all to channel", "📢 Hepsini yayınla"],
   "📢 Hammasini kanalga so'rash": ["📢 Запросить публикацию всех", "📢 Request all to channel", "📢 Hepsi için yayın iste"],
   "🔒 Hammasini yashirish": ["🔒 Скрыть все", "🔒 Hide all", "🔒 Hepsini gizle"],
@@ -325,6 +329,14 @@ const LIT = [
 
 // ---- Shablonlar (o'zgaruvchili joylar) ----
 const RX = [
+  // Testlar ro'yxati va belgilab o'chirish
+  [/Testni ochish, tahrirlash yoki o'chirish uchun nomini bosing\.\nBir nechtasini birdaniga o'chirish: «☑️ Belgilab o'chirish»\./g, "Нажмите на название, чтобы открыть, изменить или удалить тест.\nУдалить сразу несколько: «☑️ Выбрать и удалить».", "Tap a title to open, edit or delete the quiz.\nDelete several at once: «☑️ Select and delete».", "Testi açmak, düzenlemek veya silmek için adına dokunun.\nBirkaçını birden silmek için: «☑️ Seçerek sil»."],
+  [/☑️ <b>Belgilab o'chirish<\/b>/g, "☑️ <b>Выбрать и удалить</b>", "☑️ <b>Select and delete</b>", "☑️ <b>Seçerek sil</b>"],
+  [/O'chirmoqchi bo'lgan testlaringizni bosib belgilang\. Boshqa sahifaga o'tsangiz ham belgilar saqlanadi\./g, "Нажмите на тесты, которые хотите удалить. При переходе на другую страницу выбор сохраняется.", "Tap the quizzes you want to delete. Your selection is kept when you change pages.", "Silmek istediğiniz testlere dokunun. Sayfa değiştirseniz de seçim korunur."],
+  [/Belgilandi: <b>(\d+)<\/b>/g, "Выбрано: <b>$1</b>", "Selected: <b>$1</b>", "Seçilen: <b>$1</b>"],
+  [/🗑 Belgilanganlarni o'chirish \((\d+)\)/g, "🗑 Удалить выбранные ($1)", "🗑 Delete selected ($1)", "🗑 Seçilenleri sil ($1)"],
+  [/⚠️ <b>Belgilangan (\d+) ta test<\/b> o'chirilsinmi\?/g, "⚠️ Удалить <b>выбранные тесты ($1)</b>?", "⚠️ Delete the <b>$1 selected quizzes</b>?", "⚠️ <b>Seçilen $1 test</b> silinsin mi?"],
+  [/\n… va yana (\d+) ta\n/g, "\n… и ещё $1\n", "\n… and $1 more\n", "\n… ve $1 tane daha\n"],
   [/📢 (\d+) ta testni kanalga chiqaraymi\?/g, "📢 Опубликовать тестов в канале: $1?", "📢 Post $1 quizzes to the channel?", "📢 $1 test kanalda yayınlansın mı?"],
   [/📢 (\d+) ta test uchun muallifga kanalga chiqarish so'rovi yuborilsinmi\?/g, "📢 Отправить автору запрос на публикацию $1 тестов?", "📢 Send the author a request to post $1 quizzes?", "📢 $1 test için yazara yayın isteği gönderilsin mi?"],
   [/🔒 (\d+) ta testni kanaldan olaymi\?/g, "🔒 Убрать из канала тестов: $1?", "🔒 Remove $1 quizzes from the channel?", "🔒 $1 test kanaldan kaldırılsın mı?"],
@@ -426,6 +438,7 @@ const RX = [
   [/🗑 Hammasini o'chirish \((\d+)\)/g, "🗑 Удалить все ($1)", "🗑 Delete all ($1)", "🗑 Hepsini sil ($1)"],
   [/🗑 <b>(.*?)<\/b> testini o'chirasizmi\?\nNatijalar va testlar kanalidagi posti ham o'chadi\./g, "🗑 Удалить тест <b>$1</b>?\nРезультаты и пост в канале тестов тоже удалятся.", "🗑 Delete the quiz <b>$1</b>?\nIts results and tests-channel post will be deleted too.", "🗑 <b>$1</b> testi silinsin mi?\nSonuçlar ve test kanalındaki gönderi de silinir."],
   [/⚠️ <b>Barcha (\d+) ta testingiz<\/b> o'chirilsinmi\?\n\nNatijalar va testlar kanalidagi postlar ham o'chadi\. Buni qaytarib bo'lmaydi\./g, "⚠️ Удалить <b>все $1 тестов</b>?\n\nРезультаты и посты в канале тестов тоже удалятся. Это нельзя отменить.", "⚠️ Delete <b>all $1 of your quizzes</b>?\n\nResults and tests-channel posts will be deleted too. This can't be undone.", "⚠️ <b>Tüm $1 testiniz</b> silinsin mi?\n\nSonuçlar ve test kanalındaki gönderiler de silinir. Bu geri alınamaz."],
+  [/Natijalar va testlar kanalidagi postlar ham o'chadi\. Buni qaytarib bo'lmaydi\.$/g, "Результаты и посты в канале тестов тоже удалятся. Это нельзя отменить.", "Results and tests-channel posts will be deleted too. This can't be undone.", "Sonuçlar ve test kanalındaki gönderiler de silinir. Bu geri alınamaz."],
   [/🗑 (\d+) ta test o'chirildi\./g, "🗑 Удалено тестов: $1.", "🗑 $1 quizzes deleted.", "🗑 $1 test silindi."],
   [/🏁 <b>(.*?)<\/b> testi yakunlandi!/g, "🏁 Тест <b>$1</b> завершён!", "🏁 Quiz <b>$1</b> is over!", "🏁 <b>$1</b> testi bitti!"],
   [/🎲 <b>(.*?)<\/b> testiga tayyorlaning/g, "🎲 Приготовьтесь к тесту <b>$1</b>", "🎲 Get ready for the quiz <b>$1</b>", "🎲 <b>$1</b> testine hazırlanın"],
