@@ -1,13 +1,10 @@
 // LingoUP bot — Cloudflare Workers versiyasi (bepul tarifda ishlaydi)
 // QuizBot kabi ishlaydi, lekin savollar fayldan avtomatik tuziladi.
 import { DurableObject } from "cloudflare:workers";
-import { parseFile, parseText, xlsxSheets } from "./parse.js";
-import { pdfToLines } from "./pdf.js";
+import { parseFile, parseText } from "./parse.js";
 import { omrLayout, omrScan, omrHomography, toGray, gradeAnswers, answerSheetPdf, questionsPdf, resultsCsv, LETTERS } from "./omr.js";
 import { decodeJpeg } from "./jpeg.js";
 import { START_IMG, START_IMG_VER } from "./start_img.js";
-import { mergePdfs, splitPdf, extractPages, removePages, organizePdf, reversePdf, rotatePdf, addPageNumbers, addWatermark, cropPdf,
-  imagesToPdf, extractImages, compressPdf, repairPdf, makeZip, parseRanges, pageCount } from "./pdftools.js";
 import { tr, trMarkup, fromButton, LANGS, detectLang, trCommands } from "./i18n.js";
 
 const MAX_FILE = 20 * 1024 * 1024;
@@ -15,6 +12,14 @@ const MAX_QUESTIONS = 5000;
 const MIN_READY = 2; // guruhda test boshlanishi uchun kerakli "Tayyorman" soni
 const DIRS = { fwd: "So'z → tarjima", rev: "Tarjima → so'z", mix: "Aralash" };
 const TIMERS = [10, 15, 30, 45, 60, 120, 180, 240, 300, 600];
+// Test turlari: mashq (viktorina), online imtihon, bitta sahifada barcha savollar
+const MODES = { quiz: "🎯 Mashq (viktorina)", exam: "📝 Online imtihon", page: "📄 Bitta sahifada" };
+const TOTALS = [300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200]; // umumiy vaqt (soniya)
+const L10 = "ABCDEFGHIJ";
+const isSheet = (q) => q?.mode === "exam" || q?.mode === "page";
+const totalLabel = (t) => (!t ? "cheklanmagan" : t % 3600 === 0 ? `${t / 3600} soat` : `${t / 60} daqiqa`);
+const timeLine = (q) => (isSheet(q) ? `⏱ Umumiy vaqt: ${totalLabel(q.timer)}` : `⏱ Har bir savolga ${timerLabel(q.timer)}`);
+const cut = (s, n) => { s = String(s ?? ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
 const SHUFFLE = { all: "Hammasi aralashtiriladi", none: "Aralashtirilmaydi", q: "Faqat savollar", a: "Faqat javoblar" };
 
 // Pastda doim ko'rinib turadigan tugmalar (shaxsiy chatda)
@@ -27,9 +32,7 @@ const BTN_CAT = "🗂 Muallif testlari";
 const BTN_SET = "⚙️ Sozlamalar";
 const BTN_REVIEW = "🧠 Takrorlash";
 const BTN_DONATE = "💝 Qo'llab-quvvatlash";
-const BTN_TOOLS = "🧰 Fayl vositalari";
 const BTN_OMR = "📄 Titul va varaq";
-const TOOL_MAX_FILES = 30, TOOL_MAX_BYTES = 45 * 1024 * 1024;
 const DAY = 86400e3;
 const REVIEW_STEPS = [1, 3, 7]; // xatodan keyin 1 kun, so'ng 3 va 7 kun; 3 marta to'g'ri — o'zlashtirildi
 const REVIEW_MAX = 50;
@@ -41,7 +44,7 @@ const NEWQUIZ_TEXT = "📄 <b>1-usul — fayldan (tez):</b> PDF, Word, Excel yok
   "🗂 Fayl qanday bo'lishi kerakligini ko'rish uchun: /namuna";
 const TG_DELETE_URL = "https://my.telegram.org/auth?to=delete";
 const MAIN_KB = { keyboard: [[{ text: BTN_NEW }, { text: BTN_MY }], [{ text: BTN_OMR }, { text: BTN_CAT }], [{ text: BTN_REVIEW }, { text: BTN_GUIDE }],
-  [{ text: BTN_AUTHOR }, { text: BTN_SET }], [{ text: BTN_AD }, { text: BTN_TOOLS }], [{ text: BTN_DONATE }]], resize_keyboard: true, is_persistent: false, one_time_keyboard: true };
+  [{ text: BTN_AUTHOR }, { text: BTN_SET }], [{ text: BTN_AD }, { text: BTN_DONATE }]], resize_keyboard: true, is_persistent: false, one_time_keyboard: true };
 const authorOf = (env) => env.AUTHOR || "@Shehroz_hoca";
 
 // Buyruqlar menyusi: hamma uchun va faqat muallif uchun
@@ -49,19 +52,10 @@ const USER_COMMANDS = [
   { command: "start", description: "🏠 Bosh menyu — botni ishga tushirish" },
   { command: "newquiz", description: "➕ Yangi test — fayldan yoki bittalab" },
   { command: "mytests", description: "📚 Testlarim — ochish, tahrirlash, o'chirish" },
-  { command: "tests", description: "🗂 Muallif testlari — tayyor testlar" },
-  { command: "takrorlash", description: "🧠 Takrorlash — xato so'zlaringizdan test" },
   { command: "hisobot", description: "📈 Hisobot — guruh testlari va o'quvchilar" },
-  { command: "guide", description: "📖 Yo'riqnoma — botdan foydalanish" },
   { command: "namuna", description: "📄 Namunalar — test fayli qanday bo'ladi" },
-  { command: "titul", description: "📄 Titul va varaq — chop etish va tekshirish" },
   { command: "markaz", description: "🏫 Markaz — titul uchun nom va logotip" },
-  { command: "vositalar", description: "🧰 Fayl vositalari — PDF, CSV, TXT" },
   { command: "yozish", description: "💬 Muallifga yozish — bot orqali xabar" },
-  { command: "author", description: "👨‍🏫 Muallif — savol va takliflar" },
-  { command: "donat", description: "💝 Qo'llab-quvvatlash — bot rivojiga hissa" },
-  { command: "reklama", description: "📣 Reklama — botga reklama berish" },
-  { command: "settings", description: "⚙️ Sozlamalar — til, ma'lumotlarni o'chirish" },
   { command: "lang", description: "🌐 Til — interfeys tilini tanlash" },
   { command: "stop", description: "⏹ To'xtatish — davom etayotgan testni" },
   { command: "cancel", description: "❌ Bekor qilish — joriy amalni" },
@@ -70,16 +64,12 @@ const ADMIN_COMMANDS = [
   { command: "start", description: "🏠 Bosh menyu — botni ishga tushirish" },
   { command: "newquiz", description: "➕ Yangi test — fayldan yoki bittalab" },
   { command: "mytests", description: "📚 Testlarim — ochish, tahrirlash, o'chirish" },
-  { command: "tests", description: "🗂 Muallif testlari — katalog" },
-  { command: "takrorlash", description: "🧠 Takrorlash — xato so'zlaringizdan test" },
-  { command: "reklama", description: "📣 Reklama — joylash va boshqarish" },
-  { command: "adcheck", description: "🔎 Reklama tekshiruvi — kimga yetgani" },
   { command: "hisobot", description: "📈 Hisobot — guruh testlari va o'quvchilar" },
+  { command: "adcheck", description: "🔎 Reklama tekshiruvi — kimga yetgani" },
   { command: "stat", description: "📊 Statistika — foydalanuvchilar va testlar" },
   { command: "materials", description: "📚 Materiallar — yo'riqnoma va namunalar" },
   { command: "donatsozla", description: "💳 Donat sozlash — karta raqamini kiritish" },
   { command: "bans", description: "🚫 Bloklanganlar — ro'yxat va blokdan chiqarish" },
-  { command: "guide", description: "📖 Yo'riqnoma — botdan foydalanish" },
   { command: "stop", description: "⏹ To'xtatish — davom etayotgan testni" },
   { command: "cancel", description: "❌ Bekor qilish — joriy amalni" },
 ];
@@ -265,89 +255,6 @@ function quizQuestions(quiz) {
   return quiz.questions?.length ? quiz.questions : buildQuestions(quiz.pairs, quiz.count, quiz.direction || "fwd");
 }
 
-// ---------------- 🧰 Fayl vositalari: ro'yxat, sozlamalar va bajarilishi ----------------
-const MIME = { pdf: "application/pdf", zip: "application/zip", jpg: "image/jpeg", txt: "text/plain", csv: "text/csv", doc: "application/msword" };
-const rangeCheck = (v, tool) => { try { parseRanges(v, tool.pages); return null; } catch (e) { return e.message; } };
-const RANGE_HELP = "Masalan: <code>1-3, 5, 8-10</code> · <code>5-</code> — 5-dan oxirigacha";
-const TOOLS = {
-  merge: { title: "📎 <b>PDF birlashtirish</b>", icon: "📎", input: "pdf", multi: true, min: 2, go: "Birlashtirish",
-    ask: "PDF fayllarni birlashtirish tartibida yuboring (kamida 2 ta). Tugatgach «✅ Birlashtirish» ni bosing.",
-    run: async (o, get) => { const r = await mergePdfs(await get());
-      return { ...r, suffix: "_birlashtirilgan", caption: `✅ ${r.pages} sahifa` + (r.skipped ? ` · ⚠️ ${r.skipped} ta fayl o'qilmadi` : "") }; } },
-  split: { title: "✂️ <b>PDF'ni bo'lish</b>", icon: "✂️", input: "pdf", needPages: true, ask: "PDF faylni yuboring — uni bir nechta faylga bo'lamiz.",
-    steps: [{ key: "mode", q: "Qanday bo'lamiz?", choices: [[["📄 Har sahifa alohida", "each"]], [["2 tadan", "every:2"], ["5 tadan", "every:5"], ["10 tadan", "every:10"]],
-      [["✏️ Oraliqlarni o'zim yozaman", "__text"]]], textQ: `✏️ Har bir faylga tushadigan sahifalarni yozing — har oraliq alohida fayl bo'ladi.\n${RANGE_HELP}`, check: rangeCheck }],
-    run: async (o, get) => {
-      const isRange = !/^(each|every:\d+)$/.test(o.mode);
-      const r = await splitPdf((await get())[0], isRange ? "ranges" : o.mode, o.mode);
-      return { files: r.files.map((f) => ({ bytes: f.bytes, name: `sahifa_${f.label}.pdf` })), zipSuffix: "_bolingan", caption: `✅ ${r.files.length} ta faylga bo'lindi` }; } },
-  extract: { title: "📤 <b>Sahifalarni ajratib olish</b>", icon: "📤", input: "pdf", needPages: true, ask: "PDF faylni yuboring.",
-    steps: [{ key: "r", text: true, q: `Qaysi sahifalar kerak? Ular bitta yangi PDF bo'ladi.\n${RANGE_HELP}`, check: rangeCheck }],
-    run: async (o, get) => { const r = await extractPages((await get())[0], o.r); return { ...r, suffix: "_ajratilgan", caption: `✅ ${r.pages} sahifa ajratildi` }; } },
-  remove: { title: "🗑 <b>Sahifalarni o'chirish</b>", icon: "🗑", input: "pdf", needPages: true, ask: "PDF faylni yuboring.",
-    steps: [{ key: "r", text: true, q: `Qaysi sahifalarni o'chiramiz?\n${RANGE_HELP}`, check: rangeCheck }],
-    run: async (o, get) => { const r = await removePages((await get())[0], o.r); return { ...r, suffix: "_tozalangan", caption: `✅ ${r.removed} sahifa o'chirildi, ${r.pages} ta qoldi` }; } },
-  organize: { title: "🔀 <b>Sahifalar tartibini o'zgartirish</b>", icon: "🔀", input: "pdf", needPages: true, ask: "PDF faylni yuboring.",
-    steps: [{ key: "r", text: true, q: "Yangi tartibni yozing. Masalan: <code>3, 1, 2, 4-10</code>\nYozilmagan sahifalar oxiriga o'z tartibida qo'shiladi.", check: rangeCheck }],
-    run: async (o, get) => { const r = await organizePdf((await get())[0], o.r); return { ...r, suffix: "_tartiblangan", caption: `✅ ${r.pages} sahifa yangi tartibda` }; } },
-  reverse: { title: "🔃 <b>Teskari tartib</b>", icon: "🔃", input: "pdf", ask: "PDF faylni yuboring — sahifalar oxiridan boshiga qarab joylanadi.",
-    run: async (o, get) => { const r = await reversePdf((await get())[0]); return { ...r, suffix: "_teskari", caption: `✅ ${r.pages} sahifa teskari tartibda` }; } },
-  compress: { title: "🗜 <b>PDF hajmini kichraytirish</b>", icon: "🗜", input: "pdf", ask: "PDF faylni yuboring. Ichidagi rasmlar siqiladi — skanerlangan va rasmli PDF'larda ayniqsa foydali.",
-    steps: [{ key: "lvl", q: "Qanchalik siqamiz?", choices: [[["🟢 Kam (sifat yuqori)", "low"]], [["🟡 O'rtacha (tavsiya)", "mid"]], [["🔴 Kuchli (hajm eng kichik)", "high"]]] }],
-    run: async (o, get) => { const src = (await get())[0]; const r = await compressPdf(src, o.lvl);
-      const pct = Math.max(0, Math.round((1 - r.bytes.length / src.length) * 100));
-      if (r.bytes.length >= src.length) return { bytes: src, suffix: "", caption: "ℹ️ Bu faylni bundan ortiq kichraytirib bo'lmadi (rasmlari allaqachon siqilgan yoki faqat matndan iborat)." };
-      return { bytes: r.bytes, suffix: "_siqilgan", caption: `✅ ${(src.length / 1048576).toFixed(1)} MB → <b>${(r.bytes.length / 1048576).toFixed(1)} MB</b> (−${pct}%)` + (r.skipped ? `\n<i>${r.skipped} ta rasm o'zgarishsiz qoldi.</i>` : "") }; } },
-  repair: { title: "🩹 <b>PDF'ni tiklash</b>", icon: "🩹", input: "pdf", ask: "Ochilmayotgan yoki xato beradigan PDF faylni yuboring — butun sahifalarini yangi faylga ko'chirib beramiz.",
-    run: async (o, get) => { const r = await repairPdf((await get())[0]); return { ...r, suffix: "_tiklangan", caption: `✅ ${r.pages} sahifa tiklandi` + (r.lost ? ` · ⚠️ ${r.lost} ta sahifani tiklab bo'lmadi` : "") }; } },
-  img: { title: "🖼 <b>Rasm → PDF</b>", icon: "🖼", input: "img", multi: true, go: "PDF yaratish",
-    ask: "Rasmlarni yuboring (JPG yoki PNG, bir nechtasini birdaniga ham bo'ladi). PDF'da rasmlar yuborilgan tartibda bo'ladi. Tugatgach «✅ PDF yaratish» ni bosing.",
-    steps: [{ key: "orient", q: "📄 Sahifa yo'nalishi:", choices: [[["🔄 Avtomatik", "auto"]], [["▯ Portret (tik)", "portrait"], ["▭ Albom (yotiq)", "landscape"]], [["🖼 Rasm o'lchamida", "fit"]]] },
-      { key: "margin", q: "⬜ Chetlardan bo'sh joy:", choices: [[["Chetsiz", "0"], ["Kichik", "20"], ["Katta", "40"]]] }],
-    run: async (o, get) => { const r = await imagesToPdf(await get(), { orient: o.orient === "fit" ? "auto" : o.orient, size: o.orient === "fit" ? "fit" : "a4", margin: +o.margin || 0 });
-      return { ...r, suffix: "_rasmlar", caption: `✅ ${r.pages} sahifa` + (r.skipped ? ` · ⚠️ ${r.skipped} ta rasm o'qilmadi` : "") }; } },
-  imgs: { title: "🏞 <b>PDF → rasmlar</b>", icon: "🏞", input: "pdf", ask: "PDF faylni yuboring — ichidagi JPG rasmlarni chiqarib beramiz (skanerlangan PDF'lar sahifalari ham shu yo'l bilan olinadi).",
-    run: async (o, get) => { const list = await extractImages((await get())[0]);
-      return { files: list.map((x, i) => ({ bytes: x.bytes, name: `rasm_${String(i + 1).padStart(2, "0")}.jpg` })), zipSuffix: "_rasmlar",
-        empty: "PDF ichida JPG rasm topilmadi.", caption: `✅ ${list.length} ta rasm` }; } },
-  word: { title: "📝 <b>PDF → Word</b>", icon: "📝", input: "pdf", ask: "PDF faylni yuboring — ichidagi matn tahrirlanadigan Word (.doc) fayl qilib beriladi.\n<i>Faqat matn o'tadi: rasm, jadval va bezaklar o'tmaydi.</i>",
-    run: async (o, get) => { const lines = await pdfToLines((await get())[0]);
-      if (!lines.join("").trim()) throw new Error("PDF ichida matn topilmadi — u skanerlangan (rasm) bo'lishi mumkin");
-      const e = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
-      const html = `<html><head><meta charset="utf-8"><style>body{font-family:Calibri,Arial;font-size:12pt}p{margin:0 0 4pt}</style></head><body>${lines.map((l) => `<p>${e(l) || "&nbsp;"}</p>`).join("")}</body></html>`;
-      return { bytes: new TextEncoder().encode(html), ext: "doc", caption: `✅ ${lines.length} qator matn Word faylida` }; } },
-  txt: { title: "📄 <b>PDF → TXT</b>", icon: "📄", input: "pdf", ask: "PDF faylni yuboring — ichidagi matn .txt fayl qilib qaytariladi.",
-    run: async (o, get) => { const lines = await pdfToLines((await get())[0]); const text = lines.join("\n").trim();
-      if (!text) throw new Error("PDF ichida matn topilmadi — u skanerlangan (rasm) bo'lishi mumkin");
-      return { bytes: new TextEncoder().encode("﻿" + text), ext: "txt", caption: `✅ ${lines.length} qator matn` }; } },
-  rotate: { title: "🔄 <b>PDF'ni aylantirish</b>", icon: "🔄", input: "pdf", needPages: true, ask: "PDF faylni yuboring.",
-    steps: [{ key: "a", q: "Qaysi tomonga aylantiramiz?", choices: [[["↻ 90° o'ngga", "90"], ["↺ 90° chapga", "270"]], [["🔃 180°", "180"]]] },
-      { key: "r", q: "Qaysi sahifalarni?", choices: [[["📄 Hammasini", "all"]], [["✏️ Faqat ba'zilarini", "__text"]]], textQ: `Qaysi sahifalarni aylantiramiz?\n${RANGE_HELP}`, check: rangeCheck }],
-    run: async (o, get) => { const r = await rotatePdf((await get())[0], +o.a, o.r === "all" ? null : o.r); return { ...r, suffix: "_aylantirilgan", caption: `✅ ${r.pages} sahifa aylantirildi` }; } },
-  pagenum: { title: "🔢 <b>Sahifa raqamlari</b>", icon: "🔢", input: "pdf", ask: "PDF faylni yuboring.",
-    steps: [{ key: "pos", q: "Raqam qayerda tursin?", choices: [[["⬇️ Pastda, o'rtada", "bc"], ["↘️ Pastda, o'ngda", "br"]], [["⬆️ Tepada, o'rtada", "tc"], ["↗️ Tepada, o'ngda", "tr"]]] },
-      { key: "fmt", q: "Ko'rinishi:", choices: [[["1", "n"], ["1 / 10", "n/N"], ["1-sahifa", "page"]]] },
-      { key: "first", q: "Birinchi sahifa (muqova)ga ham qo'yamizmi?", choices: [[["✅ Ha", "yes"], ["❌ Yo'q, 2-sahifadan", "no"]]] }],
-    run: async (o, get) => { const r = await addPageNumbers((await get())[0], { pos: o.pos, fmt: o.fmt, skipFirst: o.first === "no" });
-      return { ...r, suffix: "_raqamlangan", caption: `✅ ${r.pages} sahifa raqamlandi` }; } },
-  watermark: { title: "💧 <b>Suv belgisi</b>", icon: "💧", input: "pdf", ask: "PDF faylni yuboring.",
-    steps: [{ key: "t", text: true, q: "Suv belgisi matnini yozing (masalan: markaz nomi yoki «NUSXA»).", check: (v) => (!v ? "Matn bo'sh" : v.length > 80 ? "80 belgidan oshmasin" : null) },
-      { key: "c", q: "Rangi:", choices: [[["⚪️ Kulrang", "grey"], ["🔵 Ko'k", "blue"], ["🔴 Qizil", "red"]]] },
-      { key: "dir", q: "Joylashuvi:", choices: [[["↗️ Qiya", "diag"], ["➡️ To'g'ri", "flat"]]] }],
-    run: async (o, get) => { const r = await addWatermark((await get())[0], o.t, { color: o.c, diagonal: o.dir !== "flat" });
-      return { ...r, suffix: "_suvbelgi", caption: `✅ ${r.pages} sahifaga suv belgisi qo'yildi` }; } },
-  crop: { title: "📐 <b>Chetlarni kesish</b>", icon: "📐", input: "pdf", ask: "PDF faylni yuboring — sahifalarning hamma tomonidan bir xil kesiladi.",
-    steps: [{ key: "mm", q: "Har tomondan qancha kesamiz?", choices: [[["5 mm", "5"], ["10 mm", "10"], ["15 mm", "15"], ["20 mm", "20"]], [["✏️ O'zim yozaman", "__text"]]],
-      textQ: "Necha millimetr kesamiz? Masalan: <code>12</code>", check: (v) => (/^\d{1,3}$/.test(v) && +v > 0 && +v <= 100 ? null : "1 dan 100 gacha son yozing") }],
-    run: async (o, get) => { const r = await cropPdf((await get())[0], +o.mm); return { ...r, suffix: "_kesilgan", caption: `✅ Har tomondan ${o.mm} mm kesildi` }; } },
-  csv: { title: "📊 <b>Excel → CSV</b>", icon: "📊", input: "xlsx", ask: "Excel faylni (.xlsx) yuboring. Har bir varaq alohida CSV fayl bo'ladi.",
-    run: async (o, get) => {
-      const sheets = (await xlsxSheets((await get())[0])).filter((sh) => sh.rows.some((r) => r.some((x) => x !== "")));
-      const q = (v) => /[",\n\r]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
-      return { files: sheets.slice(0, 20).map((sh) => ({ bytes: new TextEncoder().encode("﻿" + sh.rows.map((r) => r.map(q).join(",")).join("\r\n")),
-        name: `${sh.name.replace(/[\\/:*?"<>|]/g, "_")}.csv` })), empty: "Faylda ma'lumot topilmadi.", caption: `✅ ${Math.min(sheets.length, 20)} ta varaq`, zipSuffix: "_csv" }; } },
-};
-
 // ---------------- Umumiy ombor ----------------
 export class Store extends DurableObject {
   constructor(ctx, env) {
@@ -355,9 +262,12 @@ export class Store extends DurableObject {
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS quizzes(id TEXT PRIMARY KEY, owner INTEGER, title TEXT,
       pairs TEXT, count INTEGER, direction TEXT, timer INTEGER, created INTEGER)`);
-    for (const col of ["description TEXT", "shuffle TEXT", "questions TEXT", "chanMsg INTEGER", "public INTEGER DEFAULT 0", "status TEXT DEFAULT 'ok'", "chanReq TEXT"]) {
+    for (const col of ["description TEXT", "shuffle TEXT", "questions TEXT", "chanMsg INTEGER", "public INTEGER DEFAULT 0", "status TEXT DEFAULT 'ok'", "chanReq TEXT", "mode TEXT DEFAULT 'quiz'", "reveal INTEGER DEFAULT 0"]) {
       try { this.sql.exec(`ALTER TABLE quizzes ADD COLUMN ${col}`); } catch {}
     }
+    // Online imtihon javoblari (har bir o'quvchi uchun bitta urinish)
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS exams(qid TEXT, uid INTEGER, name TEXT, ok INTEGER, total INTEGER, secs REAL,
+      answers TEXT, questions TEXT, created INTEGER, PRIMARY KEY(qid, uid))`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS polls(id TEXT PRIMARY KEY, chat TEXT, created INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS users(uid INTEGER PRIMARY KEY, created INTEGER, blocked INTEGER DEFAULT 0)`);
@@ -390,10 +300,10 @@ export class Store extends DurableObject {
   saveQuiz(q) {
     const id = newId();
     this.sql.exec(
-      `INSERT INTO quizzes(id,owner,title,pairs,count,direction,timer,created,description,shuffle,questions)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO quizzes(id,owner,title,pairs,count,direction,timer,created,description,shuffle,questions,mode)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
       id, q.owner, q.title, JSON.stringify(q.pairs), q.questions.length, q.direction, q.timer, Date.now(),
-      q.description || "", q.shuffle || "all", JSON.stringify(q.questions));
+      q.description || "", q.shuffle || "all", JSON.stringify(q.questions), MODES[q.mode] ? q.mode : "quiz");
     return id;
   }
   getQuiz(id) {
@@ -402,7 +312,7 @@ export class Store extends DurableObject {
     return { ...r, pairs: JSON.parse(r.pairs || "[]"), questions: r.questions ? JSON.parse(r.questions) : null };
   }
   updateQuiz(id, owner, field, value) {
-    if (!["title", "description", "timer", "shuffle"].includes(field)) return false;
+    if (!["title", "description", "timer", "shuffle", "mode"].includes(field)) return false;
     this.sql.exec(`UPDATE quizzes SET ${field}=? WHERE id=? AND owner=?`, value, id, owner);
     return true;
   }
@@ -416,8 +326,26 @@ export class Store extends DurableObject {
   ownerQuizzes(owner) {
     return this.sql.exec("SELECT id,title,count,public,chanMsg,chanReq,status FROM quizzes WHERE owner=? ORDER BY created ASC", owner).toArray();
   }
+  setReveal(id, owner) {
+    this.sql.exec("UPDATE quizzes SET reveal=1 WHERE id=? AND owner=?", id, owner);
+  }
+  saveExam(r) {
+    this.sql.exec("INSERT OR IGNORE INTO exams VALUES(?,?,?,?,?,?,?,?,?)", r.qid, r.uid, r.name, r.ok, r.total, r.secs,
+      JSON.stringify(r.answers), JSON.stringify(r.questions), Date.now());
+  }
+  getExam(qid, uid) {
+    const r = this.sql.exec("SELECT * FROM exams WHERE qid=? AND uid=?", qid, uid).toArray()[0];
+    return r ? { ...r, answers: JSON.parse(r.answers), questions: JSON.parse(r.questions) } : null;
+  }
+  examCount(qid) {
+    return this.sql.exec("SELECT COUNT(*) AS n FROM exams WHERE qid=?", qid).toArray()[0].n;
+  }
+  examList(qid, after, n) {
+    return this.sql.exec("SELECT * FROM exams WHERE qid=? AND uid>? ORDER BY uid LIMIT ?", qid, after, n).toArray()
+      .map((r) => ({ ...r, answers: JSON.parse(r.answers), questions: JSON.parse(r.questions) }));
+  }
   dropQuizData(qid) {
-    for (const t of ["results", "omr", "qstats"]) this.sql.exec(`DELETE FROM ${t} WHERE qid=?`, qid);
+    for (const t of ["results", "omr", "qstats", "exams"]) this.sql.exec(`DELETE FROM ${t} WHERE qid=?`, qid);
   }
   deleteAllQuizzes(owner) {
     const own = this.sql.exec("SELECT id, chanMsg FROM quizzes WHERE owner=?", owner).toArray();
@@ -438,6 +366,7 @@ export class Store extends DurableObject {
     this.sql.exec("DELETE FROM quizzes WHERE owner=?", uid);
     this.sql.exec("DELETE FROM results WHERE uid=?", uid);
     this.sql.exec("DELETE FROM omr WHERE owner=?", uid);
+    this.sql.exec("DELETE FROM exams WHERE uid=?", uid);
     this.sql.exec("DELETE FROM review_done WHERE uid=?", uid);
     this.sql.exec("DELETE FROM settings WHERE k=?", "brand:" + uid);
     this.sql.exec("DELETE FROM deliveries WHERE uid=?", uid);
@@ -747,7 +676,8 @@ async function cardContent(env, quiz, { owner = false, takers = null, author = f
   const n = quiz.questions?.length || quiz.count;
   let text = `🎲 <b>${esc(quiz.title)}</b>\n`;
   if (quiz.description) text += `<i>${esc(quiz.description)}</i>\n`;
-  text += `\n🖊 ${n} ta savol\n⏱ Har bir savolga ${timerLabel(quiz.timer)}\n🔀 ${SHUFFLE[quiz.shuffle || "all"]}`;
+  text += `\n🧩 Turi: ${MODES[quiz.mode] || MODES.quiz}\n🖊 ${n} ta savol\n${timeLine(quiz)}\n🔀 ${SHUFFLE[quiz.shuffle || "all"]}`;
+  if (owner && quiz.mode === "exam") text += quiz.reveal ? "\n🔓 To'g'ri javoblar o'quvchilarga ochilgan" : "\n🔒 To'g'ri javoblar hali yopiq (o'quvchilar faqat ballini ko'radi)";
   const imgs = (quiz.questions || []).filter((q) => q.img).length;
   const exps = (quiz.questions || []).filter((q) => q.exp).length;
   if (imgs) text += `\n🖼 ${imgs} ta rasmli savol`;
@@ -758,11 +688,12 @@ async function cardContent(env, quiz, { owner = false, takers = null, author = f
   text += `\n\n🔗 https://t.me/${me}?start=${quiz.id}`;
   const rows = [
     [btn("▶️ Testni boshlash", `run:${quiz.id}`)],
-    [{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${quiz.id}` }],
+    isSheet(quiz) ? [] : [{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${quiz.id}` }],
     [{ text: "🔗 Testni ulashish", switch_inline_query: quiz.id }],
   ];
   if (owner) rows.push([btn("✏️ Tahrirlash", `edit:${quiz.id}`), btn("📊 Statistika", `stat:${quiz.id}`)]);
-  if (owner && quiz.status !== "pending") rows.push([btn("🗳 Kanalda so'rovnoma qilish", `cp:${quiz.id}`)]);
+  if (owner && quiz.mode === "exam" && !quiz.reveal) rows.push([btn("🔓 To'g'ri javoblarni ochish", `rvl:${quiz.id}`)]);
+  if (owner && quiz.status !== "pending" && quiz.mode !== "exam") rows.push([btn("🗳 Kanalda so'rovnoma qilish", `cp:${quiz.id}`)]);
   // EvalBee uslubidagi imkoniyatlar: titul, yuklab olish, varaqni tekshirish
   if (owner && quiz.status !== "pending") {
     rows.push([btn("📄 Titul olish", `ts:${quiz.id}`), btn("📷 Varaqni tekshirish", `sc:${quiz.id}`)]);
@@ -1003,161 +934,6 @@ export class Chat extends DurableObject {
     return this.send(`👨‍🏫 Bot muallifi: <b>${esc(a)}</b>\n\nTaklif, savol yoki hamkorlik bo'yicha yozing 👇\n\n💬 <b>Bot orqali yozish</b> — xabaringiz muallifga shu bot orqali boradi, javob ham shu yerga keladi.`,
       { reply_markup: kb([[btn("💬 Bot orqali yozish", "sup:new")], [{ text: "✉️ Telegramda yozish", url: `https://t.me/${a.replace(/^@/, "")}` }]]) });
   }
-  // ---------- 🧰 Fayl vositalari (iLovePDF kabi; fayllar saqlanmaydi — faqat Telegram file_id lar vaqtincha) ----------
-  toolsMenu(editId) {
-    const text = "🧰 <b>Fayl vositalari</b> — bepul PDF vositalari\n\n" +
-      "📑 <b>Tartibga solish:</b> birlashtirish, bo'lish, sahifalarni ajratish yoki o'chirish, tartibini o'zgartirish\n" +
-      "⚡️ <b>Optimallashtirish:</b> PDF hajmini kichraytirish, buzilgan PDF'ni tiklash\n" +
-      "🔄 <b>O'girish:</b> rasm → PDF, PDF → rasm, PDF → Word/TXT, Excel → CSV\n" +
-      "✏️ <b>Tahrirlash:</b> aylantirish, sahifa raqami, suv belgisi, chetlarni kesish\n\n" +
-      "<i>Fayllar botda saqlanmaydi: natija yuborilgach hammasi o'chadi. Har bir fayl 20 MB gacha.</i>";
-    const reply_markup = kb([
-      [btn("📎 Birlashtirish", "tl:merge"), btn("✂️ Bo'lish", "tl:split")],
-      [btn("📤 Sahifalarni ajratish", "tl:extract"), btn("🗑 Sahifalarni o'chirish", "tl:remove")],
-      [btn("🔀 Tartibni o'zgartirish", "tl:organize"), btn("🔃 Teskari tartib", "tl:reverse")],
-      [btn("🗜 Hajmini kichraytirish", "tl:compress"), btn("🩹 PDF'ni tiklash", "tl:repair")],
-      [btn("🖼 Rasm → PDF", "tl:img"), btn("🏞 PDF → rasmlar", "tl:imgs")],
-      [btn("📝 PDF → Word", "tl:word"), btn("📄 PDF → TXT", "tl:txt")],
-      [btn("🔄 Aylantirish", "tl:rotate"), btn("🔢 Sahifa raqami", "tl:pagenum")],
-      [btn("💧 Suv belgisi", "tl:watermark"), btn("📐 Chetlarni kesish", "tl:crop")],
-      [btn("📊 Excel → CSV", "tl:csv")]]);
-    return editId ? this.edit(editId, text, { reply_markup }) : this.send(text, { reply_markup });
-  }
-  async startTool(kind, editId) {
-    const T = TOOLS[kind];
-    if (!T) return this.toolsMenu(editId);
-    await this.st.put("tool", { kind, files: [], bytes: 0, opts: {} });
-    const t = `${T.title}\n\n${T.ask}` + (T.multi ? `\n\n<i>Har bir fayl 20 MB gacha, jami ${TOOL_MAX_FILES} tagacha.</i>` : "");
-    return this.edit(editId, t, { reply_markup: kb([[btn("❌ Bekor qilish", "tl:cancel")]]) });
-  }
-  async downloadTg(fileId) {
-    const f = await this.tgx("getFile", { file_id: fileId });
-    if (!f.ok) throw new Error("Faylni olib bo'lmadi (20 MB dan katta bo'lishi mumkin)");
-    const r = await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${f.result.file_path}`);
-    if (!r.ok) throw new Error("Faylni yuklab bo'lmadi, qaytadan yuboring");
-    return new Uint8Array(await r.arrayBuffer());
-  }
-  async sendFile(bytes, filename, caption, type = "application/octet-stream") {
-    const fd = new FormData();
-    fd.append("chat_id", String(this.chatId));
-    if (caption) { fd.append("caption", caption); fd.append("parse_mode", "HTML"); }
-    fd.append("document", new Blob([bytes], { type }), filename);
-    const r = await fetch(`https://api.telegram.org/bot${this.env.BOT_TOKEN}/sendDocument`, { method: "POST", body: fd });
-    return r.json().catch(() => ({ ok: false }));
-  }
-  async onToolInput(m) {
-    const tool = await this.st.get("tool");
-    const T = TOOLS[tool?.kind];
-    if (!T) { await this.st.delete("tool"); return this.send("❗ Vosita muddati o'tgan. Qaytadan: /vositalar"); }
-    const d = m.document;
-    const name = d?.file_name || "rasm.jpg";
-    const size = d?.file_size || m.photo?.at(-1)?.file_size || 0;
-    if (size > 20 * 1024 * 1024) return this.send("❗ Fayl 20 MB dan katta — Telegram botlarga bunday faylni yuklab olishga ruxsat bermaydi.");
-    const isPdf = d && (/pdf/i.test(d.mime_type || "") || /\.pdf$/i.test(name));
-    const isImg = m.photo || (d && (/^image\/(jpeg|png)/i.test(d.mime_type || "") || /\.(jpe?g|png)$/i.test(name)));
-    const isXlsx = d && /\.xlsx$/i.test(name);
-    const okType = T.input === "img" ? isImg : T.input === "xlsx" ? isXlsx : isPdf;
-    if (!okType) return this.send(T.input === "img" ? "❗ JPG yoki PNG rasm yuboring." : T.input === "xlsx"
-      ? "❗ .xlsx fayl yuboring. Eski .xls bo'lsa, Excel'da «Saqlash → .xlsx» qiling." : "❗ PDF fayl yuboring.");
-    if (tool.step && !T.multi) return this.send("ℹ️ Fayl allaqachon qabul qilingan. Yuqoridagi savolga javob bering yoki /cancel");
-    const file = { id: m.photo ? m.photo.at(-1).file_id : d.file_id, name };
-    if (T.multi) {
-      if (tool.files.length >= TOOL_MAX_FILES) return this.send(`❗ Eng ko'pi ${TOOL_MAX_FILES} ta fayl.`);
-      if (tool.bytes + size > TOOL_MAX_BYTES) return this.send("❗ Fayllar jami hajmi juda katta (45 MB gacha). Shu yergacha bajaring.");
-      tool.files.push(file);
-      tool.bytes += size;
-      if (tool.status) await this.tgx("deleteMessage", { chat_id: this.chatId, message_id: tool.status });
-      const n = tool.files.length;
-      const r = await this.send(`${T.icon} Qabul qilindi: <b>${n}</b> ta. Yana yuboring yoki tugating.`,
-        { reply_markup: kb([[btn(`✅ ${T.go} (${n})`, "tl:go")], [btn("❌ Bekor qilish", "tl:cancel")]]) });
-      tool.status = r.result?.message_id;
-      await this.st.put("tool", tool);
-      return;
-    }
-    tool.files = [file];
-    // Sahifa sonini bilish kerak bo'lgan vositalar uchun faylni oldindan ochib ko'ramiz
-    if (T.needPages) {
-      try { tool.pages = await pageCount(await this.downloadTg(file.id)); }
-      catch (e) { await this.st.delete("tool"); return this.send(`❗ ${esc(e.message)} /vositalar`); }
-    }
-    await this.st.put("tool", tool);
-    return this.askToolStep(tool);
-  }
-  // Keyingi sozlamani so'rash yoki bajarish
-  async askToolStep(tool, editId) {
-    const T = TOOLS[tool.kind];
-    const step = (T.steps || []).find((s) => tool.opts[s.key] === undefined);
-    if (!step) return this.runTool(editId, tool);
-    tool.step = step.key;
-    await this.st.put("tool", tool);
-    const head = tool.pages ? `📄 <b>${esc(tool.files[0].name)}</b> — ${tool.pages} sahifa\n\n` : tool.files.length > 1 ? `${T.icon} ${tool.files.length} ta fayl\n\n` : "";
-    const rows = (step.choices || []).map((row) => row.map(([label, v]) => btn(label, `tl:o:${v}`)));
-    rows.push([btn("❌ Bekor qilish", "tl:cancel")]);
-    const text = head + step.q + (step.text ? "\n\n<i>Javobni xabar qilib yozing.</i>" : "");
-    return editId ? this.edit(editId, text, { reply_markup: kb(rows) }) : this.send(text, { reply_markup: kb(rows) });
-  }
-  async onToolOpt(val, msgId) {
-    const tool = await this.st.get("tool");
-    if (!tool?.step) return this.edit(msgId, "❗ Muddati o'tgan. Qaytadan: /vositalar");
-    const step = TOOLS[tool.kind].steps.find((s) => s.key === tool.step);
-    if (val === "__text") { tool.textFor = step.key; tool.opts[step.key] = undefined; await this.st.put("tool", tool);
-      return this.edit(msgId, step.textQ || step.q, { reply_markup: kb([[btn("❌ Bekor qilish", "tl:cancel")]]) }); }
-    tool.opts[step.key] = val;
-    tool.step = null;
-    if (step.then) step.then(tool, val);
-    return this.askToolStep(tool, msgId);
-  }
-  async onToolText(m) {
-    const tool = await this.st.get("tool");
-    const T = TOOLS[tool.kind];
-    const step = T.steps.find((s) => s.key === (tool.textFor || tool.step));
-    if (!step || (!step.text && !tool.textFor)) return this.send("Yuqoridagi tugmalardan birini tanlang yoki /cancel");
-    const v = (m.text || "").trim();
-    if (step.check) { const err = step.check(v, tool); if (err) return this.send(`❗ ${esc(err)}\nQaytadan yozing yoki /cancel`); }
-    tool.opts[step.key] = v;
-    tool.step = null; tool.textFor = null;
-    return this.askToolStep(tool);
-  }
-  async runTool(msgId, tool) {
-    tool ||= await this.st.get("tool");
-    const T = TOOLS[tool?.kind];
-    if (!tool?.files?.length) return msgId ? this.edit(msgId, "❗ Hali fayl yuborilmadi.") : this.send("❗ Hali fayl yuborilmadi.");
-    if (T.min && tool.files.length < T.min)
-      return this.edit(msgId, `❗ Kamida ${T.min} ta fayl kerak.`, { reply_markup: kb([[btn("❌ Bekor qilish", "tl:cancel")]]) });
-    // Ko'p faylli vositada sozlamalar «Tayyor» bosilgandan keyin so'raladi
-    if (T.multi && (T.steps || []).some((s) => tool.opts[s.key] === undefined) && !tool.asked) {
-      tool.asked = true;
-      if (tool.status && tool.status !== msgId) await this.tgx("deleteMessage", { chat_id: this.chatId, message_id: tool.status });
-      return this.askToolStep(tool, msgId);
-    }
-    await this.st.delete("tool");
-    const say = (t) => (msgId ? this.edit(msgId, t) : this.send(t));
-    await say("⏳ Tayyorlanmoqda…");
-    await this.tgx("sendChatAction", { chat_id: this.chatId, action: "upload_document" });
-    const base = (tool.files[0].name || "fayl").replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 50) || "fayl";
-    try {
-      const out = await T.run(tool.opts, async () => Promise.all(tool.files.map((f) => this.downloadTg(f.id))), tool);
-      const files = out.files || [{ bytes: out.bytes, name: `${base}${out.suffix || ""}.${out.ext || "pdf"}` }];
-      if (!files.length) return say(`❗ ${out.empty || "Natija bo'sh."} /vositalar`);
-      const big = files.reduce((a, f) => a + f.bytes.length, 0);
-      const send = async (bytes, nm, cap) => {
-        if (bytes.length > 49 * 1024 * 1024) throw new Error("Natija 50 MB dan katta — Telegram yuborishga ruxsat bermaydi");
-        const r = await this.sendFile(bytes, nm, cap, MIME[nm.split(".").pop()] || "application/octet-stream");
-        if (!r.ok) throw new Error("Faylni yuborib bo'lmadi");
-      };
-      if (files.length <= 5) {
-        for (let i = 0; i < files.length; i++) await send(files[i].bytes, files[i].name, i === files.length - 1 ? out.caption : undefined);
-      } else {
-        if (big > 49 * 1024 * 1024) throw new Error("Natija 50 MB dan katta — kamroq qismga bo'ling");
-        await send(makeZip(files.map((f) => ({ name: f.name, bytes: f.bytes }))), `${base}${out.zipSuffix || ""}.zip`, `🗂 ${files.length} ta fayl ZIP arxivda.\n${out.caption || ""}`);
-      }
-      return say("✅ Tayyor. Yana: /vositalar");
-    } catch (e) {
-      console.log("Vosita xatosi", e);
-      return say(`❗ ${esc(String(e?.message || e).slice(0, 200))}\n\nQaytadan: /vositalar`);
-    }
-  }
-
   // ---------- Muallif bilan yozishma ----------
   async askSupport(editId) {
     await this.st.put("awaitSupport", 1);
@@ -1230,10 +1006,10 @@ export class Chat extends DurableObject {
     }
     const isNew = missed.length > 0;
     // Muallifga maxsus buyruqlar menyusi (faqat unga ko'rinadi)
-    if (isPrivate && this.isAuthor((m || cq).from) && !(await this.st.get("adminCmds8"))) {
+    if (isPrivate && this.isAuthor((m || cq).from) && !(await this.st.get("adminCmds9"))) {
       await this.tgx("setMyCommands", { commands: ADMIN_COMMANDS, scope: { type: "chat", chat_id: uid } });
       await this.store().setSetting("authorId", String(uid));
-      await this.st.put("adminCmds8", 1);
+      await this.st.put("adminCmds9", 1);
     }
     if (isPrivate && uid && cq?.data !== "chk" && !(await this.isMember(uid))) {
       const arg = m?.text?.match(/^\/start\s+(\S+)/)?.[1];
@@ -1333,7 +1109,7 @@ export class Chat extends DurableObject {
     }
     // Muallif reklama postini yuboryapti
     // Muallif bilan yozishma: foydalanuvchi xabari muallifga, muallif javobi foydalanuvchiga
-    if (isPrivate && !text.startsWith("/") && ![BTN_NEW, BTN_MY, BTN_CAT, BTN_REVIEW, BTN_GUIDE, BTN_AUTHOR, BTN_AD, BTN_SET, BTN_DONATE, BTN_TOOLS, BTN_OMR].includes(text)) {
+    if (isPrivate && !text.startsWith("/") && ![BTN_NEW, BTN_MY, BTN_CAT, BTN_REVIEW, BTN_GUIDE, BTN_AUTHOR, BTN_AD, BTN_SET, BTN_DONATE, BTN_OMR].includes(text)) {
       const replyTo = this.isAuthor(m.from) ? await this.st.get("awaitReply") : null;
       if (replyTo) return this.sendSupportReply(m, replyTo);
       if (await this.st.get("awaitSupport")) return this.forwardToAuthor(m);
@@ -1355,13 +1131,9 @@ export class Chat extends DurableObject {
         reply_markup: kb([[btn("📤 Post qilib yuborish", "admode:send")], [btn("📌 Yuborish va tepaga qadash", "admode:pin")], [btn("❌ Bekor qilish", "ad:cancel")]]) });
     }
     // Kanalda so'rovnoma: foydalanuvchi kanal manzilini yozdi yoki kanaldan post forward qildi
-    if (isPrivate && !text.startsWith("/") && (m.photo || (m.text && ![BTN_NEW, BTN_MY, BTN_CAT, BTN_REVIEW, BTN_GUIDE, BTN_AUTHOR, BTN_AD, BTN_SET, BTN_DONATE, BTN_TOOLS, BTN_OMR].includes(text)))
+    if (isPrivate && !text.startsWith("/") && (m.photo || (m.text && ![BTN_NEW, BTN_MY, BTN_CAT, BTN_REVIEW, BTN_GUIDE, BTN_AUTHOR, BTN_AD, BTN_SET, BTN_DONATE, BTN_OMR].includes(text)))
       && ((await this.st.get("awaitBrand")) || 0) > Date.now()) return this.brandInput(m);
     if (isPrivate && !text.startsWith("/") && (await this.st.get("awaitCpost"))) return this.cpostChannel(m);
-    if (isPrivate && m.text && !text.startsWith("/") && ![BTN_NEW, BTN_MY, BTN_CAT, BTN_REVIEW, BTN_GUIDE, BTN_AUTHOR, BTN_AD, BTN_SET, BTN_DONATE, BTN_TOOLS, BTN_OMR].includes(text)) {
-      const tl = await this.st.get("tool");
-      if (tl && (tl.textFor || TOOLS[tl.kind]?.steps?.find((x) => x.key === tl.step)?.text)) return this.onToolText(m);
-    }
     // Javob varaqasini tekshirish rejimi: surat kelsa — skaner qilamiz
     if (isPrivate && (m.photo || /^image\//.test(m.document?.mime_type || "")) && (await this.st.get("awaitScan"))) return this.scanPhoto(m);
     if (text.startsWith("/")) {
@@ -1389,9 +1161,6 @@ export class Chat extends DurableObject {
           return isPrivate ? this.omrList(m.from.id, 0) : null;
         case "markaz":
           return isPrivate ? this.brandMenu() : null;
-        case "vositalar":
-        case "tools":
-          return isPrivate ? this.toolsMenu() : null;
         case "yozish":
         case "support":
           return isPrivate ? this.askSupport() : null;
@@ -1423,7 +1192,7 @@ export class Chat extends DurableObject {
             const rows = await store.adDeliveryCounts();
             const cs = this.env.CASTER.get(this.env.CASTER.idFromName("main"));
             const det = await cs.details();
-            const jobs = det.jobs.length ? det.jobs.map((j, i) => `${i + 1}. ${j.type === "send" ? "📤 tarqatish" : "🗑 olib tashlash"} #${j.ad}: ✅ ${j.ok} / ❌ ${j.fail} (🚫 ${j.blocked}), ${j.age} daq oldin boshlangan` +
+            const jobs = det.jobs.length ? det.jobs.map((j, i) => `${i + 1}. ${j.type === "send" ? "📤 tarqatish" : j.type === "reveal" ? "🔓 imtihon javoblari" : "🗑 olib tashlash"} #${j.ad}: ✅ ${j.ok} / ❌ ${j.fail} (🚫 ${j.blocked}), ${j.age} daq oldin boshlangan` +
               (j.errors ? `, ⚠️ ${j.errors} marta xato` : "") + (j.lastError ? `\n   Telegram: <code>${esc(j.lastError)}</code>` : "")).join("\n") : "bo'sh";
             const navbat = `\n\n⚙️ <b>Navbat:</b> ${jobs}` + (det.alarm ? `\n⏰ Keyingi ishga tushish: ${fmtDate(det.alarm)}` : "\n⏰ Rejalashtirilmagan") +
               (det.lastCrash ? `\n💥 Oxirgi ichki xato: <code>${esc(det.lastCrash)}</code>` : "");
@@ -1530,7 +1299,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-12-17 · v11 (xatolar tuzatildi)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v12 (3 xil test turi)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
@@ -1539,7 +1308,6 @@ export class Chat extends DurableObject {
     }
     if (!isPrivate) return;
     if (!m.document && (await this.st.get("awaitMat"))) await this.st.delete("awaitMat");
-    if ((m.document || m.photo) && (await this.st.get("tool"))) return this.onToolInput(m);
     if (m.document && (await this.st.get("awaitMat")) && this.isAuthor(m.from)) return this.onMaterialFile(m.document, m.caption);
     if (m.document) return this.onFile(m.document);
     if (m.poll) return this.onQuizPoll(m.poll);
@@ -1557,7 +1325,6 @@ export class Chat extends DurableObject {
     if (text === BTN_GUIDE) return this.guideMenu();
     if (text === BTN_REVIEW) return this.reviewMenu(m.from.id);
     if (text === BTN_DONATE) return this.donateMenu();
-    if (text === BTN_TOOLS) return this.toolsMenu();
     if (text === BTN_OMR) return isPrivate ? this.omrList(m.from.id, 0) : null;
     if (text === BTN_AD) return this.isAuthor(m.from) ? this.adMenu() : this.adContact();
     if (!text) return;
@@ -1856,11 +1623,24 @@ export class Chat extends DurableObject {
     return editId ? this.edit(editId, text, { reply_markup }) : this.send(text, { reply_markup });
   }
 
+  async askMode(create, editId) {
+    create.step = "mode";
+    await this.st.put("create", create);
+    const text = "🧩 <b>Test turini tanlang:</b>\n\n" +
+      "🎯 <b>Mashq (viktorina)</b> — savollar bittalab chiqadi, javob darhol ko'rinadi. Guruhda ham o'tkazish mumkin.\n\n" +
+      "📝 <b>Online imtihon</b> — har kim bir marta topshiradi va faqat ballini ko'radi. To'g'ri javoblar siz ruxsat berganingizdan keyin hammaga yuboriladi.\n\n" +
+      "📄 <b>Bitta sahifada</b> — barcha savollar bir sahifada, umumiy vaqt bilan. Javoblarni istalgan tartibda belgilab, oxirida yakunlanadi.";
+    const reply_markup = kb(Object.entries(MODES).map(([k, v]) => [btn(v, `md:${k}`)]));
+    return editId ? this.edit(editId, text, { reply_markup }) : this.send(text, { reply_markup });
+  }
   async askTimer(create, editId) {
+    if (!MODES[create.mode]) return this.askMode(create, editId);
     create.step = "timer";
     await this.st.put("create", create);
-    const text = "⏱ Har bir savol uchun vaqtni tanlang:\n<i>Guruhda hamma shu vaqt ichida javob beradi.</i>";
-    const reply_markup = timerKb("tm");
+    const sheet = create.mode !== "quiz";
+    const text = sheet ? "⏱ Butun test uchun umumiy vaqtni tanlang:\n<i>Vaqt tugasa, test o'zi yakunlanadi.</i>"
+      : "⏱ Har bir savol uchun vaqtni tanlang:\n<i>Guruhda hamma shu vaqt ichida javob beradi.</i>";
+    const reply_markup = sheet ? totalKb("tm") : timerKb("tm");
     return editId ? this.edit(editId, text, { reply_markup }) : this.send(text, { reply_markup });
   }
 
@@ -1888,7 +1668,7 @@ export class Chat extends DurableObject {
     } else questions = buildQuestions(create.pairs, create.count, direction);
     const store = this.store();
     const id = await store.saveQuiz({ owner: uid, title: create.title, description: create.description || "",
-      pairs, direction, timer: create.timer, shuffle: create.shuffle, questions });
+      pairs, direction, timer: create.timer, shuffle: create.shuffle, questions, mode: create.mode });
     await this.st.delete("create");
     const quiz = await store.getQuiz(id);
     const author = this.isAuthor(from);
@@ -1933,7 +1713,7 @@ export class Chat extends DurableObject {
       }
       const title = `${create.title} (${k + 1}-qism)`.slice(0, 100);
       const id = await store.saveQuiz({ owner: uid, title, description: create.description || "",
-        pairs: create.mcq ? [] : idx.map((i) => create.pairs[i]), direction, timer: create.timer, shuffle: create.shuffle, questions });
+        pairs: create.mcq ? [] : idx.map((i) => create.pairs[i]), direction, timer: create.timer, shuffle: create.shuffle, questions, mode: create.mode });
       const bad = author ? null : badWord(quizTexts({ title, description: create.description, questions }));
       if (bad) { await store.setStatus(id, "pending"); pending++; if (pending === 1) await this.reportToAdmin(await store.getQuiz(id), "🚨 <b>Shubhali test (avtomatik filtr)</b>", `🔎 Topilgan so'z: <code>${esc(bad)}</code>\n`); }
       made.push({ id, title, n: questions.length, bad: !!bad });
@@ -1978,10 +1758,10 @@ export class Chat extends DurableObject {
     const who = byAuthor ? "⭐ Muallif testi" : `👤 Tuzuvchi: ${esc([from.first_name, from.last_name].filter(Boolean).join(" ") || "obunachi")}`;
     let text = `🎲 <b>${esc(quiz.title)}</b>\n`;
     if (quiz.description) text += `<i>${esc(quiz.description)}</i>\n`;
-    text += `\n🖊 ${n} ta savol\n⏱ Har bir savolga ${timerLabel(quiz.timer)}\n${who}`;
+    text += `\n🧩 ${MODES[quiz.mode] || MODES.quiz}\n🖊 ${n} ta savol\n${timeLine(quiz)}\n${who}`;
     const r = await this.tgx("sendMessage", { chat_id: ch, text, parse_mode: "HTML",
       reply_markup: kb([[{ text: "▶️ Testni boshlash", url: `https://t.me/${me}?start=${quiz.id}` }],
-        [{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${quiz.id}` }]]) });
+        ...(isSheet(quiz) ? [] : [[{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${quiz.id}` }]])]) });
     if (r.ok) await this.store().setChanMsg(quiz.id, r.result.message_id);
     return r;
   }
@@ -2122,6 +1902,7 @@ export class Chat extends DurableObject {
     const reply_markup = kb([
       [btn("✏️ Nomi", `ef:title:${quiz.id}`), btn("📝 Tavsif", `ef:desc:${quiz.id}`)],
       [btn("⏱ Vaqt", `ef:timer:${quiz.id}`), btn("🔀 Aralashtirish", `ef:shuf:${quiz.id}`)],
+      [btn("🧩 Test turi", `ef:mode:${quiz.id}`)],
       [btn("🖼 Savollarga rasm va izoh", `qe:${quiz.id}:0`)],
       [btn("🗑 O'chirish", `del:${quiz.id}`)],
       [btn("⬅️ Orqaga", `open:${quiz.id}`)],
@@ -2476,7 +2257,7 @@ export class Chat extends DurableObject {
     }
 
     // Test yaratish
-    if (["sec", "secp", "cnt", "dir", "ttl", "dsc", "tm", "shf", "spl", "spo"].includes(kind)) {
+    if (["sec", "secp", "cnt", "dir", "ttl", "dsc", "md", "tm", "shf", "spl", "spo"].includes(kind)) {
       const create = await this.st.get("create");
       if (!create) return answer("Faylni qayta yuboring", true);
       if (kind === "secp") {
@@ -2541,8 +2322,14 @@ export class Chat extends DurableObject {
       }
       if (kind === "ttl") { await this.askDesc(create, msgId); return answer(); }
       if (kind === "dsc") { create.description = ""; await this.askTimer(create, msgId); return answer(); }
+      if (kind === "md") {
+        create.mode = MODES[val] ? val : "quiz";
+        await answer();
+        return this.askTimer(create, msgId);
+      }
       if (kind === "tm") {
-        create.timer = parseInt(val, 10) || 30;
+        const t = parseInt(val, 10);
+        create.timer = Number.isFinite(t) && t >= 0 ? t : 30;
         create.step = "shuffle";
         await this.st.put("create", create);
         await this.edit(msgId, "🔀 Savollar va javob variantlari aralashtirilsinmi?\n<i>Har safar boshqacha tartibda chiqadi.</i>",
@@ -2550,7 +2337,7 @@ export class Chat extends DurableObject {
         return answer();
       }
       if (kind === "shf") {
-        if (!create.count || !create.timer) return answer("Faylni qayta yuboring", true);
+        if (!create.count || create.timer == null) return answer("Faylni qayta yuboring", true);
         create.shuffle = SHUFFLE[val] ? val : "all";
         await answer("Test yaratildi!");
         return this.finishCreate(create, uid, msgId, cq.from);
@@ -2721,7 +2508,7 @@ export class Chat extends DurableObject {
       return;
     }
 
-    if (["edit", "ef", "et", "es", "del", "delok", "stat"].includes(kind)) {
+    if (["edit", "ef", "et", "es", "em", "del", "delok", "stat"].includes(kind)) {
       const id = val.split(":").pop();
       const quiz = await store.getQuiz(id);
       if (!quiz) return answer("Test topilmadi", true);
@@ -2745,12 +2532,25 @@ export class Chat extends DurableObject {
           return this.send(field === "title" ? `✏️ Yangi nomni yozing:\n(hozirgi: <b>${esc(quiz.title)}</b>)` :
             "📝 Yangi tavsifni yozing (o'chirish uchun «-» yozing):");
         }
-        if (field === "timer") return this.edit(msgId, "⏱ Yangi vaqtni tanlang:", { reply_markup: timerKb("et", `:${id}`) });
+        if (field === "timer") return this.edit(msgId, isSheet(quiz) ? "⏱ Butun test uchun umumiy vaqt:" : "⏱ Har bir savol uchun vaqt:",
+          { reply_markup: isSheet(quiz) ? totalKb("et", `:${id}`) : timerKb("et", `:${id}`) });
+        if (field === "mode") return this.edit(msgId, `🧩 Test turini tanlang (hozirgi: ${MODES[quiz.mode] || MODES.quiz}):`,
+          { reply_markup: kb([...Object.entries(MODES).map(([k, v]) => [btn(v, `em:${k}:${id}`)]), [btn("⬅️ Orqaga", `edit:${id}`)]]) });
         if (field === "shuf") return this.edit(msgId, "🔀 Aralashtirishni tanlang:", { reply_markup: shuffleKb("es", `:${id}`) });
+      }
+      if (kind === "em") {
+        const m = MODES[val.split(":")[0]] ? val.split(":")[0] : "quiz";
+        if ((m === "quiz") !== !isSheet(quiz)) {
+          // Vaqt ma'nosi o'zgaradi: savolga vaqt ↔ umumiy vaqt
+          const n = quiz.questions?.length || quiz.count || 10;
+          await store.updateQuiz(id, uid, "timer", m === "quiz" ? 30 : Math.min(7200, Math.max(300, Math.ceil(n * 60 / 300) * 300)));
+        }
+        await store.updateQuiz(id, uid, "mode", m);
+        return this.showCard(await store.getQuiz(id), uid, msgId);
       }
       if (kind === "et" || kind === "es") {
         const v = val.split(":")[0];
-        if (kind === "et") await store.updateQuiz(id, uid, "timer", parseInt(v, 10) || 30);
+        if (kind === "et") { const t = parseInt(v, 10); await store.updateQuiz(id, uid, "timer", Number.isFinite(t) && t >= 0 ? t : 30); }
         else await store.updateQuiz(id, uid, "shuffle", SHUFFLE[v] ? v : "all");
         return this.showCard(await store.getQuiz(id), uid, msgId);
       }
@@ -2772,6 +2572,36 @@ export class Chat extends DurableObject {
     if (kind === "cp" || kind === "cpi" || kind === "cpgo" || kind === "cpx") return this.cpostCallback(kind, val, msgId, uid, answer);
 
     // Test o'tkazish
+    if (kind === "sh") return this.onSheetCb(cq, val, answer);
+    if (kind === "shs") {
+      const quiz = await store.getQuiz(val);
+      if (!quiz) return answer("Test o'chirilgan", true);
+      await answer();
+      return this.startSheet(quiz, uid, cq.from, msgId);
+    }
+    if (kind === "exd") {
+      const quiz = await store.getQuiz(val);
+      const ex = quiz && (await store.getExam(quiz.id, uid));
+      if (!ex || !quiz.reveal) return answer("Javoblar hali ochilmagan", true);
+      await answer();
+      for (const t of sheetDetail(quiz.title, ex)) await this.send(t);
+      return;
+    }
+    if (kind === "rvl" || kind === "rvlok") {
+      const quiz = await store.getQuiz(val);
+      if (!quiz || quiz.owner !== uid) return answer("Faqat test egasi uchun", true);
+      if (quiz.reveal) return answer("Javoblar allaqachon ochilgan", true);
+      await answer();
+      const n = await store.examCount(quiz.id);
+      if (kind === "rvl")
+        return this.edit(msgId, `🔓 <b>${esc(quiz.title)}</b> — to'g'ri javoblarni ochamizmi?\n\n` +
+          `Imtihonni topshirgan ${n} kishiga har birining xatolari va to'g'ri javoblari yuboriladi. Bundan keyin topshirganlar ham javoblarni darhol ko'radi. Buni qaytarib bo'lmaydi.`,
+          { reply_markup: kb([[btn("✅ Ha, ochish", `rvlok:${quiz.id}`), btn("⬅️ Yo'q", `open:${quiz.id}`)]]) });
+      await store.setReveal(quiz.id, uid);
+      if (n) await this.env.CASTER.get(this.env.CASTER.idFromName("main")).enqueue({ type: "reveal", qid: quiz.id, admin: this.chatId });
+      await this.edit(msgId, `🔓 Javoblar ochildi.${n ? ` ${n} kishiga yuborilmoqda — tugagach xabar beraman.` : " Hali hech kim topshirmagan."}`);
+      return this.showCard(await store.getQuiz(quiz.id), uid);
+    }
     if (kind === "run") {
       const quiz = await store.getQuiz(val);
       if (!quiz) return answer("Test o'chirilgan", true);
@@ -2801,14 +2631,7 @@ export class Chat extends DurableObject {
       if (val === "del") { await store.setSetting("donate", ""); return this.edit(msgId, "🗑 Donat ma'lumoti o'chirildi. Qayta sozlash: /donatsozla"); }
       return this.donateSetup();
     }
-    if (kind === "tl") {
-      await answer();
-      if (val === "cancel") { await this.st.delete("tool"); return this.edit(msgId, "❌ Bekor qilindi. /vositalar"); }
-      if (val === "go") return this.runTool(msgId);
-      if (val.startsWith("o:")) return this.onToolOpt(val.slice(2), msgId);
-      if (TOOLS[val]) return this.startTool(val, msgId);
-      return this.toolsMenu(msgId);
-    }
+    if (kind === "tl") return answer("Fayl vositalari olib tashlangan", true);
     if (kind === "sup") {
       await answer();
       if (val === "new") return this.askSupport();
@@ -3189,8 +3012,163 @@ export class Chat extends DurableObject {
     await this.st.setAlarm(Date.now() + Math.max(3, cp.interval) * 1000);
   }
 
+  // ---------- Online imtihon va bitta sahifali test (javoblar tugmalar bilan belgilanadi) ----------
+  sheetPer(sh) { return sh.mode === "exam" ? 1 : 5; }
+  sheetPages(sh) { return Math.max(1, Math.ceil(sh.questions.length / this.sheetPer(sh))); }
+  sheetText(sh) {
+    const per = this.sheetPer(sh), n = sh.questions.length, pages = this.sheetPages(sh);
+    const from = sh.page * per, to = Math.min(n, from + per);
+    let head = `${sh.mode === "exam" ? "📝" : "📄"} <b>${esc(sh.title)}</b>\n✍️ Belgilangan: ${sh.ans.filter((a) => a >= 0).length}/${n}` +
+      (pages > 1 ? ` · ${sh.page + 1}/${pages}-${sh.mode === "exam" ? "savol" : "sahifa"}` : "");
+    if (sh.deadline) head += `\n⏳ Tugash vaqti: ${fmtDate(sh.deadline).slice(6)} (~${Math.max(0, Math.ceil((sh.deadline - Date.now()) / 60000))} daq qoldi)`;
+    let t = "";
+    for (const lim of [100, 60, 35, 20]) {
+      let body = "";
+      for (let i = from; i < to; i++) {
+        const q = sh.questions[i];
+        body += `\n\n<b>${i + 1}.</b> ${esc(cut(q.q, lim * 3))}${q.img ? " 🖼" : ""}\n` +
+          q.opts.map((o, k) => `${sh.ans[i] === k ? "🔘" : "▫️"} ${L10[k]}) ${esc(cut(o, lim))}`).join("\n");
+      }
+      t = head + body;
+      if (t.length <= 4000) break;
+    }
+    return t;
+  }
+  sheetKb(sh) {
+    const per = this.sheetPer(sh), n = sh.questions.length, pages = this.sheetPages(sh);
+    const from = sh.page * per, to = Math.min(n, from + per);
+    const rows = [];
+    for (let i = from; i < to; i++) {
+      const q = sh.questions[i];
+      const b = q.opts.map((_, k) => btn(`${sh.ans[i] === k ? "🔘 " : ""}${per > 1 ? i + 1 : ""}${L10[k]}`, `sh:a:${i}:${k}`));
+      for (let j = 0; j < b.length; j += 5) rows.push(b.slice(j, j + 5));
+      if (q.img) rows.push([btn(`🖼 ${i + 1}-savol rasmi`, `sh:img:${i}`)]);
+    }
+    const nav = [];
+    if (sh.page > 0) nav.push(btn("⬅️ Oldingi", `sh:p:${sh.page - 1}`));
+    if (sh.page < pages - 1) nav.push(btn("Keyingi ➡️", `sh:p:${sh.page + 1}`));
+    if (nav.length) rows.push(nav);
+    if (pages > 1) rows.push([btn("⏭ Belgilanmagan savolga", "sh:u")]);
+    rows.push([btn("🏁 Yakunlash", "sh:f")]);
+    return kb(rows);
+  }
+  async sheetIntro(quiz, uid, editId) {
+    const store = this.store();
+    if (quiz.mode === "exam") {
+      const ex = await store.getExam(quiz.id, uid);
+      if (ex) return this.send(`📝 Siz «${esc(quiz.title)}» imtihonini topshirgansiz: <b>${ex.ok}/${ex.total}</b> (${Math.round(ex.ok * 100 / Math.max(ex.total, 1))}%).` +
+        (quiz.reveal ? "" : "\nTo'g'ri javoblar o'qituvchi ruxsat berganda shu yerga yuboriladi."),
+        quiz.reveal ? { reply_markup: kb([[btn("📖 Javoblarimni ko'rish", `exd:${quiz.id}`)]]) } : {});
+    }
+    const n = quizQuestions(quiz).length;
+    let text = `${quiz.mode === "exam" ? "📝" : "📄"} <b>${esc(quiz.title)}</b>\n` + (quiz.description ? `<i>${esc(quiz.description)}</i>\n` : "") +
+      `\n🧩 ${MODES[quiz.mode]}\n🖊 ${n} ta savol\n${timeLine(quiz)}\n\n`;
+    text += quiz.mode === "exam"
+      ? "📌 Savollar bittalab ko'rsatiladi, orqaga qaytib javobni o'zgartirish mumkin.\n📌 Imtihonni <b>faqat bir marta</b> topshirasiz.\n📌 Oxirida faqat ballingiz ko'rinadi."
+      : "📌 Barcha savollar sahifalarda, javoblarni istalgan tartibda belgilaysiz.\n📌 Oxirida natija va xatolaringiz ko'rsatiladi.";
+    text += quiz.timer ? "\n📌 Vaqt tugasa, test o'zi yakunlanadi." : "";
+    text += "\n\nTayyor bo'lsangiz, boshlang 👇";
+    const reply_markup = kb([[btn("▶️ Boshlash", `shs:${quiz.id}`)]]);
+    return editId ? this.edit(editId, text, { reply_markup }) : this.send(text, { reply_markup });
+  }
+  async startSheet(quiz, uid, from, msgId) {
+    if (quiz.status === "pending" && quiz.owner !== uid) return this.send("⏳ Test tekshiruvda.");
+    if (await this.st.get("sess")) return this.send("⏳ Bu chatda test davom etmoqda. To'xtatish: /stop");
+    const cur = await this.st.get("sheet");
+    if (cur) {
+      if (cur.qid !== quiz.id) return this.send(`⏳ Sizda ochiq test bor: «${esc(cur.title)}». Avval uni yakunlang yoki /stop`);
+      const r = await this.send(this.sheetText(cur), { reply_markup: this.sheetKb(cur) });
+      cur.msgId = r.result?.message_id;
+      return this.st.put("sheet", cur);
+    }
+    if (quiz.mode === "exam" && (await this.store().getExam(quiz.id, uid))) return this.sheetIntro(quiz, uid);
+    const questions = prepare(quizQuestions(quiz), quiz.shuffle || "all");
+    if (!questions.length) return this.send("❗ Savol tuzib bo'lmadi.");
+    const sh = { qid: quiz.id, title: quiz.title, mode: quiz.mode, uid, questions, ans: questions.map(() => -1), page: 0,
+      name: [from?.first_name, from?.last_name].filter(Boolean).join(" ") || "Foydalanuvchi",
+      started: Date.now(), deadline: quiz.timer ? Date.now() + quiz.timer * 1000 : 0 };
+    if (msgId) await this.edit(msgId, `🚀 «${esc(quiz.title)}» boshlandi!`);
+    const r = await this.send(this.sheetText(sh), { reply_markup: this.sheetKb(sh) });
+    sh.msgId = r.result?.message_id;
+    await this.st.put("sheet", sh);
+    if (sh.deadline) {
+      const a = await this.st.getAlarm();
+      if (!a || a > sh.deadline) await this.st.setAlarm(sh.deadline);
+    }
+  }
+  async onSheetCb(cq, val, answer) {
+    const sh = await this.st.get("sheet");
+    if (!sh || sh.uid !== cq.from.id) return answer("Bu test yakunlangan", true);
+    if (sh.deadline && Date.now() > sh.deadline + 2000) { await answer("⌛ Vaqt tugadi"); return this.finishSheet(sh, "time"); }
+    const [act, a, b] = val.split(":");
+    const pages = this.sheetPages(sh);
+    sh.msgId = cq.message.message_id;
+    if (act === "a") {
+      const i = +a, k = +b;
+      if (!sh.questions[i] || !(k >= 0 && k < sh.questions[i].opts.length)) return answer();
+      sh.ans[i] = sh.ans[i] === k ? -1 : k;
+      if (sh.mode === "exam" && sh.ans[i] >= 0 && sh.page < pages - 1) sh.page++;
+    } else if (act === "p") sh.page = Math.min(Math.max(0, +a || 0), pages - 1);
+    else if (act === "u") {
+      const j = sh.ans.findIndex((x) => x < 0);
+      if (j < 0) return answer("✅ Hamma savol belgilangan");
+      sh.page = Math.floor(j / this.sheetPer(sh));
+    } else if (act === "img") {
+      await answer();
+      const q = sh.questions[+a];
+      if (q?.img) await this.tgx("sendPhoto", { chat_id: this.chatId, photo: q.img, caption: `${+a + 1}-savol rasmi` });
+      return;
+    } else if (act === "f") {
+      await answer();
+      const left = sh.ans.filter((x) => x < 0).length;
+      return this.edit(sh.msgId, `🏁 <b>${esc(sh.title)}</b> — yakunlaysizmi?` + (left ? `\n\n⚠️ ${left} ta savol belgilanmagan.` : "\n\n✅ Hamma savol belgilangan."),
+        { reply_markup: kb([[btn("✅ Ha, yakunlash", "sh:fy")], [btn("⬅️ Davom etish", "sh:back")]]) });
+    } else if (act === "fy") { await answer(); return this.finishSheet(sh, "user"); }
+    await this.st.put("sheet", sh);
+    await answer();
+    return this.edit(sh.msgId, this.sheetText(sh), { reply_markup: this.sheetKb(sh) });
+  }
+  async finishSheet(sh, reason) {
+    await this.st.delete("sheet");
+    const n = sh.questions.length;
+    const ok = sh.ans.filter((a, i) => a === sh.questions[i].correct).length;
+    const secs = ((sh.deadline ? Math.min(Date.now(), sh.deadline) : Date.now()) - sh.started) / 1000;
+    const pct = Math.round(ok * 100 / Math.max(n, 1));
+    const late = reason === "time" ? " (⌛ vaqt tugadi)" : "";
+    if (sh.msgId) await this.edit(sh.msgId, `${sh.mode === "exam" ? "📝" : "📄"} <b>${esc(sh.title)}</b> — yakunlandi${late}.`, { reply_markup: kb([]) });
+    const store = this.store();
+    const quiz = await store.getQuiz(sh.qid);
+    const pl = quiz ? await store.addResult(sh.qid, sh.uid, sh.name, ok, n, secs) : null;
+    const place = pl ? `\n🏆 ${pl.total} ishtirokchi ichida <b>${pl.place}-o'rin</b>` : "";
+    const row = { ok, total: n, answers: sh.ans, questions: sh.questions.map((q) => ({ q: q.q, opts: q.opts, correct: q.correct, ...(q.exp ? { exp: q.exp } : {}) })) };
+    if (sh.mode === "exam") {
+      if (quiz) await store.saveExam({ qid: sh.qid, uid: sh.uid, name: sh.name, secs, ...row });
+      await this.send(`📝 <b>${esc(sh.title)}</b> — imtihon yakunlandi${late}\n\n🎯 Natijangiz: <b>${ok}/${n}</b> (${pct}%)\n⏱ ${fmtTime(secs)}${place}` +
+        (quiz?.reveal ? "\n\n📖 Javoblar tahlili quyida." : "\n\n🔒 Qaysi savollarda xato qilganingiz o'qituvchi ruxsat berganda shu yerga yuboriladi."));
+      if (quiz?.reveal) for (const t of sheetDetail(sh.title, row)) await this.send(t);
+      return;
+    }
+    // Bitta sahifali test: natija va xatolar darhol
+    const wrongQs = sh.questions.filter((q, i) => sh.ans[i] !== q.correct && q.pair);
+    const right = sh.questions.filter((q, i) => sh.ans[i] === q.correct && q.pair).map((q) => q.pair);
+    const rv = await store.reviewUpdate(sh.uid, wrongQs, right, false, sh.title);
+    await this.send(`📄 <b>${esc(sh.title)}</b> — test yakunlandi${late}\n\n✅ To'g'ri — ${ok}\n❌ Xato — ${sh.ans.filter((a, i) => a >= 0 && a !== sh.questions[i].correct).length}\n` +
+      `⚪️ Belgilanmagan — ${sh.ans.filter((a) => a < 0).length}\n🎯 ${pct}% · ⏱ ${fmtTime(secs)}${place}` +
+      (rv.added ? `\n\n🧠 ${rv.added} ta so'z takrorlash ro'yxatingizga qo'shildi: /takrorlash` : ""),
+      { reply_markup: kb([[btn("🔁 Qayta urinish", `run:${sh.qid}`)], [{ text: "🔗 Ulashish", switch_inline_query: sh.qid }]]) });
+    if (ok < n) for (const t of sheetDetail(sh.title, row)) await this.send(t);
+  }
+
   // ---------- Test sessiyasi ----------
   async prepareSession(quiz, userId, chatType, { record = true, review = false } = {}) {
+    if (isSheet(quiz)) {
+      if (chatType !== "private") {
+        const me = await botName(this.env);
+        return this.send(`${quiz.mode === "exam" ? "📝" : "📄"} «${esc(quiz.title)}» — <b>${MODES[quiz.mode]}</b> turidagi test. U har kim uchun alohida, botning shaxsiy chatida yechiladi.`,
+          { reply_markup: kb([[{ text: "▶️ Botda yechish", url: `https://t.me/${me}?start=${quiz.id}` }]]) });
+      }
+      return this.sheetIntro(quiz, userId);
+    }
     const old = await this.st.get("sess");
     if (old) {
       // Tayyorgarlik bosqichida qolib ketgan eski sessiyani almashtiramiz
@@ -3269,6 +3247,18 @@ export class Chat extends DurableObject {
     // Saqlangan fayl muddati tugagan bo'lsa — o'chiramiz
     const src = await this.st.get("src");
     if (src && src.exp <= Date.now()) await this.st.delete("src");
+    const sh = await this.st.get("sheet");
+    if (sh) {
+      const srcAt = src && src.exp > Date.now() ? src.exp + 1000 : 0;
+      if (sh.deadline && Date.now() >= sh.deadline - 1000) {
+        await this.finishSheet(sh, "time");
+        if (srcAt) await this.st.setAlarm(srcAt);
+        return;
+      }
+      const next = [sh.deadline, srcAt].filter(Boolean);
+      if (next.length) await this.st.setAlarm(Math.min(...next));
+      return;
+    }
     const sess = await this.st.get("sess");
     if (!sess || sess.phase !== "run") {
       if (src && src.exp > Date.now()) await this.st.setAlarm(src.exp + 1000);
@@ -3363,6 +3353,8 @@ export class Chat extends DurableObject {
   async stop(userId) {
     this.chatId ??= await this.st.get("chatId");
     if (!this.lang) await this.loadLang();
+    const sh = await this.st.get("sheet");
+    if (sh) return this.finishSheet(sh, "user");
     const sess = await this.st.get("sess");
     if (!sess) return this.send("Hozir test ketmayapti.");
     if (sess.isGroup && userId !== sess.starter) {
@@ -3479,6 +3471,29 @@ function cpIntervalKb() {
   return kb([CP_STEPS.slice(0, 3).map(b), CP_STEPS.slice(3).map(b), [btn("❌ Bekor qilish", "cpx:none")]]);
 }
 
+function totalKb(prefix, suffix = "") {
+  const b = (t) => btn(t % 3600 === 0 ? `${t / 3600} soat` : `${t / 60} daq`, `${prefix}:${t}${suffix}`);
+  return kb([TOTALS.slice(0, 3).map(b), TOTALS.slice(3, 6).map(b), TOTALS.slice(6).map(b), [btn("♾ Cheklanmagan", `${prefix}:0${suffix}`)]]);
+}
+// Imtihon/varaq natijasi: xato va belgilanmagan savollar to'g'ri javobi bilan (Telegram chegarasiga bo'lib)
+function sheetDetail(title, r) {
+  const lines = [];
+  r.questions.forEach((q, i) => {
+    const a = r.answers[i];
+    if (a === q.correct) return;
+    lines.push(`<b>${i + 1}.</b> ${esc(cut(q.q, 200))}\n` + (a >= 0 ? `❌ Siz: ${L10[a]}) ${esc(cut(q.opts[a], 80))}` : "⚪️ Belgilanmagan") +
+      `\n✅ To'g'ri: ${L10[q.correct]}) ${esc(cut(q.opts[q.correct], 80))}` + (q.exp ? `\n💡 ${esc(cut(q.exp, 200))}` : ""));
+  });
+  let cur = `📖 <b>${esc(title)}</b> — javoblar tahlili\n🎯 Natija: <b>${r.ok}/${r.total}</b>` +
+    (lines.length ? `\n❌ Xato yoki belgilanmagan: ${lines.length} ta (qolganlari to'g'ri)` : "\n🏆 Hammasi to'g'ri!");
+  const out = [];
+  for (const l of lines) {
+    if (cur.length + l.length + 2 > 3800) { out.push(cur); cur = l; } else cur += "\n\n" + l;
+  }
+  out.push(cur);
+  return out;
+}
+
 function timerKb(prefix, suffix = "") {
   const b = (t) => btn(timerShort(t), `${prefix}:${t}${suffix}`);
   return kb([TIMERS.slice(0, 4).map(b), TIMERS.slice(4, 7).map(b), TIMERS.slice(7).map(b)]);
@@ -3502,12 +3517,12 @@ async function onInline(iq, env) {
     const n = z.questions?.length || z.count;
     let text = `🎲 <b>${esc(z.title)}</b>\n`;
     if (z.description) text += `<i>${esc(z.description)}</i>\n`;
-    text += `\n🖊 ${n} ta savol\n⏱ Har bir savolga ${timerLabel(z.timer)}`;
+    text += `\n🧩 ${MODES[z.mode] || MODES.quiz}\n🖊 ${n} ta savol\n${timeLine(z)}`;
     results.push({
-      type: "article", id: z.id, title: z.title, description: tr(lang, `${n} ta savol · ${timerLabel(z.timer)}`),
+      type: "article", id: z.id, title: z.title, description: tr(lang, `${n} ta savol · ${isSheet(z) ? totalLabel(z.timer) : timerLabel(z.timer)}`),
       input_message_content: { message_text: tr(lang, text), parse_mode: "HTML" },
       reply_markup: trMarkup(lang, kb([[{ text: "▶️ Testni boshlash", url: `https://t.me/${me}?start=${z.id}` }],
-        [{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${z.id}` }]])),
+        ...(isSheet(z) ? [] : [[{ text: "👥 Guruhda boshlash", url: `https://t.me/${me}?startgroup=${z.id}` }]])])),
     });
   }
   return tg(env, "answerInlineQuery", { inline_query_id: iq.id, results, cache_time: 0, is_personal: true });
@@ -3613,7 +3628,7 @@ export class Caster extends DurableObject {
     }
     const job = q[0];
     if (!job) { await this.st.put("queue", q); return this.scheduleExpiry(); }
-    const ad = await store.getAd(job.ad);
+    const ad = job.type === "reveal" ? null : await store.getAd(job.ad);
     const done = async (text) => {
       q.shift();
       await this.st.put("queue", q);
@@ -3621,6 +3636,26 @@ export class Caster extends DurableObject {
       if (q.length) await this.st.setAlarm(Date.now() + 500);
       else await this.scheduleExpiry();
     };
+    if (job.type === "reveal") {
+      // Online imtihon: o'qituvchi ruxsat bergach, har bir topshirganga xatolari va to'g'ri javoblari
+      const quiz = await store.getQuiz(job.qid);
+      if (!quiz) return done();
+      const rows = await store.examList(job.qid, job.after, 10);
+      if (!rows.length) return done(`🔓 «${esc(quiz.title)}» javoblari ${job.ok} kishiga yuborildi` + (job.fail ? `, ${job.fail} kishiga yetmadi (botni bloklagan)` : "") + ".");
+      for (const r of rows) {
+        let fail = false;
+        for (const t of sheetDetail(quiz.title, r)) {
+          const x = await tg(this.env, "sendMessage", { chat_id: r.uid, text: t, parse_mode: "HTML" });
+          if (x.error_code === 429) { q[0] = job; await this.st.put("queue", q); return this.st.setAlarm(Date.now() + ((x.parameters?.retry_after || 5) + 1) * 1000); }
+          if (!x.ok) { fail = true; break; }
+        }
+        fail ? job.fail++ : job.ok++;
+        job.after = r.uid;
+      }
+      q[0] = job;
+      await this.st.put("queue", q);
+      return this.st.setAlarm(Date.now() + 1100);
+    }
     if (!ad) return done();
 
     if (job.type === "send") {
