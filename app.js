@@ -30,7 +30,7 @@ h1{flex:1;min-width:0;font-size:16px;margin:0;overflow:hidden;text-overflow:elli
 #foot,#lf{position:fixed;left:0;right:0;bottom:0;z-index:2;background:var(--bg);border-top:1px solid var(--card);padding:10px 16px calc(10px + env(safe-area-inset-bottom))}
 #go{max-width:720px;margin:auto}
 #net{max-width:720px;margin:0 auto 6px;font-size:13px;color:var(--red)}#net:empty{display:none}
-#full{flex:none;width:36px;height:36px;border:0;border-radius:8px;background:var(--card);font-size:18px}
+#full,#lfull{flex:none;width:36px;height:36px;border:0;border-radius:8px;background:var(--card);font-size:18px}
 /* Xabar va oynachalar */
 #msg{max-width:480px;margin:16vh auto 0;padding:0 24px 24px;text-align:center}#msg h2{font-size:22px;margin:0 0 12px}#msg p{color:var(--hint);white-space:pre-line;margin:0 0 20px}
 .score{font-size:44px;font-weight:700;margin:0 0 8px}
@@ -64,12 +64,24 @@ h1{flex:1;min-width:0;font-size:16px;margin:0;overflow:hidden;text-overflow:elli
 .q label{padding:13px 16px;margin:8px 0}
 #foot{left:auto;right:var(--edge);bottom:24px;width:var(--side);padding:0;border:0}#go{min-height:56px;margin:0}
 }
+/* Ro'yxat kompyuterda: sarlavha va qidiruv bir qatorda, testlar bir necha ustunda, oynachalar o'rtada */
+@media(min-width:860px){
+#lh{display:flex;gap:24px;align-items:center;padding:calc(18px + var(--safe)) max(28px,calc(50vw - 620px)) 16px}
+#lh>div{margin:0!important;max-width:none}#lh .lr{display:contents}#lh .lr>*{order:2;flex:none}#lh .lr>h1{order:0;flex:1 1 0;min-width:0;font-size:22px}#lh>div:last-child{order:1;flex:0 1 420px}
+#ll{max-width:none;margin:0;padding:20px max(28px,calc(50vw - 620px)) 110px;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+.t{min-height:72px;padding:14px 18px;align-items:flex-start}.tb{padding:6px 10px;border-radius:8px}
+#lf>div{max-width:420px}
+#dlg{background:rgba(0,0,0,.6)}#dlg>div{max-width:520px;background:var(--bg);border:1px solid var(--card);border-radius:16px;padding:28px}
+}
+@media(hover:hover) and (min-width:860px){.tb:hover{background:var(--card)}}
+/* Kichik telefonlar */
+@media(max-width:359px){#lh,#ll,#lf{padding-left:12px;padding-right:12px}.lr{gap:8px}#lh h1{font-size:16px}.t{padding:10px 12px}#dlg{padding-left:16px;padding-right:16px}}
 [hidden]{display:none!important}
 </style></head><body>
 <header id="top" hidden><div class="row"><h1 id="title"></h1><div id="time" role="timer"></div><button id="full" hidden>⛶</button></div><div id="nums"></div></header>
 <main id="list" hidden></main>
 <footer id="foot" hidden><div id="net" role="status"></div><button id="go" class="big"></button></footer>
-<header id="lh" hidden><div class="lr"><h1 id="lt"></h1><button id="all" class="tb" hidden></button><button id="pick" class="tb" hidden></button></div><div><input id="find" type="search" autocomplete="off"></div></header>
+<header id="lh" hidden><div class="lr"><h1 id="lt"></h1><button id="all" class="tb" hidden></button><button id="pick" class="tb" hidden></button><button id="lfull" hidden>⛶</button></div><div><input id="find" type="search" autocomplete="off"></div></header>
 <main id="ll" hidden></main>
 <footer id="lf" hidden><div><button id="rm" class="big red"></button></div></footer>
 <div id="msg" aria-live="polite"><p>…</p></div>
@@ -133,10 +145,11 @@ function openTest(id){stopTest();qid=id;show("","…");api("open",{q:id}).then(f
   S=r;ans=r.ans;end=r.left==null?0:Date.now()+r.left;dirty=busy=over=false;build();safe(function(){W.enableClosingConfirmation()});tick();timer=setInterval(tick,500);desktop()},function(){fail("net")})}
 $("go").onclick=function(){var left=S.qs.length-ans.filter(function(a){return a>=0}).length;dialog(left?T.left+left:T.allQ,"",[[T.yes,finish],[T.cont,null,"sec"]])};
 document.addEventListener("visibilitychange",function(){if(document.hidden)save()});
-function full(on){try{on?W.requestFullscreen():W.exitFullscreen()}catch(e){$("full").hidden=true}}
+function full(on){try{on?W.requestFullscreen():W.exitFullscreen()}catch(e){fullBtn(false)}}
+function fullBtn(on){["full","lfull"].forEach(function(i){$(i).hidden=!on})}
 var deskOn=false;
-function desktop(){if(deskOn||!desk||!W.isVersionAtLeast||!W.isVersionAtLeast("8.0")||!W.requestFullscreen)return;deskOn=true;var b=$("full");b.hidden=false;b.title=T.full;b.setAttribute("aria-label",T.full);b.onclick=function(){full(!W.isFullscreen)};
- safe(function(){W.onEvent("fullscreenFailed",function(){if(!W.isFullscreen)b.hidden=true})});if(!W.isFullscreen)full(true)}
+function desktop(){if(deskOn||!desk||!W.isVersionAtLeast||!W.isVersionAtLeast("8.0")||!W.requestFullscreen)return;deskOn=true;fullBtn(true);["full","lfull"].forEach(function(i){var b=$(i);b.title=T.full;b.setAttribute("aria-label",T.full);b.onclick=function(){full(!W.isFullscreen)}});
+ safe(function(){W.onEvent("fullscreenFailed",function(){if(!W.isFullscreen)fullBtn(false)})});if(!W.isFullscreen)full(true)}
 safe(function(){W.BackButton.onClick(function(){if(!$("dlg").hidden&&over){$("dlg").hidden=true;return}save();stopTest();showList()})});
 
 // ---------- Ro'yxat ----------
@@ -156,7 +169,7 @@ function bar(){$("lt").textContent=(S0.v==="cat"?T.cat:T.my)+" · "+(picking?sel
  var every=found.length&&found.every(function(x){return sel.has(x.id)});$("all").hidden=!picking||!found.length;$("all").textContent=every?T.none:T.all;$("lf").hidden=!picking||$("ll").hidden;$("rm").textContent=T.rm+" ("+sel.size+")";$("rm").disabled=!sel.size}
 function render(){var w=norm($("find").value).split(/\s+/).filter(Boolean),box=$("ll"),f=document.createDocumentFragment();found=S0.items.filter(function(x){return w.every(function(y){return has(x.key,y)})});
  found.slice(0,shown).forEach(function(x){f.appendChild(card(x))});if(!found.length){var p=el("p",S0.items.length?T.nf0:T.empty);p.id="none";f.appendChild(p)}box.textContent="";box.appendChild(f);bar()}
-function more(){if($("ll").hidden||shown>=found.length||window.innerHeight+window.scrollY<document.body.scrollHeight-600)return;var f=document.createDocumentFragment();found.slice(shown,shown+60).forEach(function(x){f.appendChild(card(x))});shown+=60;$("ll").appendChild(f)}
+function more(){if($("ll").hidden||shown>=found.length||window.innerHeight+window.scrollY<document.documentElement.scrollHeight-600)return;var f=document.createDocumentFragment();found.slice(shown,shown+60).forEach(function(x){f.appendChild(card(x))});shown+=60;$("ll").appendChild(f);more()}
 window.addEventListener("scroll",more,{passive:true});window.addEventListener("resize",more);
 $("find").oninput=function(){shown=60;window.scrollTo(0,0);render();more()};
 $("pick").onclick=function(){picking=!picking;sel.clear();render()};
@@ -177,8 +190,8 @@ function edit(x){var f=el("div"),n=el("input"),d=el("textarea"),m=el("select"),t
  times();m.onchange=times;f.append(field(T.name,n),field(T.desc,d),field(T.mode,m),ft,field(T.shuf,s),err);
  dialog("✏️ "+T.edit,"",[[T.save,function(b){b.disabled=true;err.textContent="";api("edit",{id:x.id,title:n.value,descr:d.value,mode:m.value,timer:+t.value,shuffle:s.value}).then(function(r){b.disabled=false;if(r.err){err.textContent=errText(r.err);return}
   Object.assign(x,r.item);x.key=norm(x.title);render();detail(x)},function(){b.disabled=false;err.textContent=T.e.net})},"",1],[T.cancel,function(){detail(x)},"sec"]],f)}
-function showList(){if(!S0)return loadList();screen("list");render()}
-function loadList(){show("","…");api("list",{v:view}).then(function(r){if(r.err)return fail(r.err);r.items.forEach(function(x){x.key=norm(x.title)});S0=r;$("find").placeholder=T.find;$("find").setAttribute("aria-label",T.find);showList()},function(){fail("net")})}
+function showList(){if(!S0)return loadList();screen("list");render();more()}
+function loadList(){show("","…");api("list",{v:view}).then(function(r){if(r.err)return fail(r.err);r.items.forEach(function(x){x.key=norm(x.title)});S0=r;$("find").placeholder=T.find;$("find").setAttribute("aria-label",T.find);showList();desktop()},function(){fail("net")})}
 
 if(!W||!W.initData)show("",T.tg);else if(P.get("q"))openTest(P.get("q"));else{hasList=true;loadList()}
 })();

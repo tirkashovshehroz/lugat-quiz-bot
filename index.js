@@ -1444,7 +1444,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v17 (avtomatik testlarda tanlov va kanalga chiqarish)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v18 (ro'yxat kompyuter va telefonga moslashadi)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
