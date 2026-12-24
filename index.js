@@ -6,6 +6,7 @@ import { omrLayout, omrScan, omrHomography, toGray, gradeAnswers, answerSheetPdf
 import { decodeJpeg } from "./jpeg.js";
 import { START_IMG, START_IMG_VER } from "./start_img.js";
 import { GUIDE_PDF, GUIDE_VER } from "./guide_pdf.js";
+import { APP_HTML } from "./app.js";
 import { tr, trMarkup, fromButton, LANGS, detectLang, trCommands } from "./i18n.js";
 
 const MAX_FILE = 20 * 1024 * 1024;
@@ -17,6 +18,7 @@ const TIMERS = [10, 15, 30, 45, 60, 120, 180, 240, 300, 600];
 const MODES = { quiz: "🎯 Mashq (viktorina)", exam: "📝 Online imtihon", page: "📄 Bitta sahifada" };
 const TOTALS = [300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200]; // umumiy vaqt (soniya)
 const L10 = "ABCDEFGHIJ";
+const APP_GRACE = 5000; // oynadagi test: vaqt tugagach oxirgi javoblar yetib kelishi uchun qo'shimcha (ms)
 const isSheet = (q) => q?.mode === "exam" || q?.mode === "page";
 const totalLabel = (t) => (!t ? "cheklanmagan" : t % 3600 === 0 ? `${t / 3600} soat` : `${t / 60} daqiqa`);
 const timeLine = (q) => (isSheet(q) ? `⏱ Umumiy vaqt: ${totalLabel(q.timer)}` : `⏱ Har bir savolga ${timerLabel(q.timer)}`);
@@ -417,6 +419,15 @@ export class Store extends DurableObject {
   }
   catalog(owner, offset, n) {
     return this.sql.exec("SELECT id,title,count FROM quizzes WHERE owner=? AND public=1 AND status='ok' ORDER BY created DESC LIMIT ? OFFSET ?", owner, n, offset).toArray();
+  }
+  // Alohida oynadagi ro'yxat uchun: qisqa ma'lumot, hammasi birdaniga
+  appList(owner, onlyPublic) {
+    return this.sql.exec(`SELECT id,title,count,mode,timer,shuffle,description,public,chanMsg,status,
+      (SELECT COUNT(*) FROM results r WHERE r.qid=quizzes.id) AS took FROM quizzes WHERE owner=?${onlyPublic ? " AND public=1 AND status='ok'" : ""} ORDER BY created DESC`, owner).toArray();
+  }
+  saveSettings(id, owner, e) {
+    this.sql.exec("UPDATE quizzes SET title=?, description=?, timer=?, shuffle=?, mode=? WHERE id=? AND owner=?",
+      e.title, e.description, e.timer, e.shuffle, e.mode, id, owner);
   }
   countByOwner(owner) {
     return this.sql.exec("SELECT COUNT(*) AS n FROM quizzes WHERE owner=? AND public=1", owner).toArray()[0].n;
@@ -1094,8 +1105,13 @@ export class Chat extends DurableObject {
     return this.send("✅ Siz blokdan chiqarildingiz. Botdan yana foydalanishingiz mumkin — /start");
   }
 
-  async handle(update, chatId) {
+  // Botdagi tugma sahifani Telegram ichida alohida oynada ochadi (faqat shaxsiy chatda ishlaydi)
+  appBtn(text, query) {
+    return { text, web_app: { url: `${this.origin}/app?${query}` } };
+  }
+  async handle(update, chatId, origin) {
     this.chatId = chatId;
+    if (origin) this.origin = origin;
     await this.st.put("chatId", chatId);
     const m = update.message;
     const cq = update.callback_query;
@@ -1415,7 +1431,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v15 (kitobdan avtomatik testlar)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v16 (test va ro'yxatlar alohida oynada)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
@@ -1931,6 +1947,9 @@ export class Chat extends DurableObject {
     const aid = +((await store.getSetting("authorId")) || 0);
     const total = aid ? await store.countByOwner(aid) : 0;
     if (!total) return this.send("🗂 Muallif testlari hali joylanmagan. Tez orada qo'shiladi!");
+    if (this.origin && !editId && this.chatId > 0)
+      return this.send(`🗂 <b>Muallif testlari</b> (${total} ta)\n\nRo'yxat alohida oynada ochiladi: testni nomi bo'yicha topib, shu yerda yechasiz 👇`,
+        { reply_markup: kb([[this.appBtn("🗂 Ro'yxatni ochish", "v=cat")], [btn("💬 Chatda ko'rish", "cat:0")]]) });
     const per = LIST_PER, pages = Math.ceil(total / per);
     page = Math.min(Math.max(0, page), pages - 1);
     const rows = (await store.catalog(aid, page * per, per)).map((r) => [btn(`🎲 ${r.title} · ${r.count} savol`, `open:${r.id}`)]);
@@ -1966,6 +1985,9 @@ export class Chat extends DurableObject {
       const t = "Hali test yo'q. Faylni yuboring yoki /newquiz 📄";
       return editId ? this.edit(editId, t, { reply_markup: kb([]) }) : this.send(t);
     }
+    if (this.origin && !editId && this.chatId > 0)
+      return this.send(`📚 <b>Sizning testlaringiz</b> (${total} ta)\n\nRo'yxat alohida oynada ochiladi: qidirish, yechish, tahrirlash va bir nechtasini belgilab o'chirish shu yerda 👇`,
+        { reply_markup: kb([[this.appBtn("📚 Ro'yxatni ochish", "v=my")], [btn("💬 Chatda ko'rish", "mypg:0")]]) });
     const pages = Math.ceil(total / PER);
     page = Math.min(Math.max(0, page), pages - 1);
     const rows = await store.listQuizzes(owner, page * PER, PER);
@@ -2127,6 +2149,8 @@ export class Chat extends DurableObject {
     const takers = owner ? await this.store().takers(quiz.id) : null;
     const author = owner && String(uid) === String(await this.store().getSetting("authorId"));
     const c = await cardContent(this.env, quiz, { owner, takers, author });
+    if (this.origin && this.chatId > 0 && !isSheet(quiz) && quiz.status !== "pending")
+      c.reply_markup.inline_keyboard.splice(1, 0, [this.appBtn("📄 Oynada yechish (hamma savol birga)", `q=${quiz.id}`)]);
     if (!owner && isAdmin) c.reply_markup.inline_keyboard.push(
       [btn("🗑 Admin: o'chirish", `mod:del:${quiz.id}`), btn("🚫 Tuzuvchini bloklash", `mod:ban:${quiz.id}`)]);
     else if (!owner && String(quiz.owner) !== String(await this.store().getSetting("authorId")))
@@ -2340,7 +2364,7 @@ export class Chat extends DurableObject {
         if (this.env.TESTS_CHANNEL)
           for (const mid of res.posts) await this.tgx("deleteMessage", { chat_id: this.env.TESTS_CHANNEL, message_id: mid });
         for (const k of ["sess", "create", "edit", "retry", "reg", "awaitAd", "adDraft", "awaitMat", "pendingStart", "src", "book", "manual",
-          "tool", "cpDraft", "awaitCpost", "awaitScan", "awaitBrand", "awaitSupport", "awaitDonate", "langStart"]) await this.st.delete(k);
+          "tool", "cpDraft", "awaitCpost", "awaitScan", "awaitBrand", "awaitSupport", "awaitDonate", "langStart", "sheetLast"]) await this.st.delete(k);
         return this.edit(msgId, `✅ Ma'lumotlaringiz o'chirildi.\n🎲 O'chirilgan testlar: ${res.quizzes}\n\nBotdan yana foydalanishingiz mumkin — /start`);
       }
       if (val !== "no")
@@ -2832,6 +2856,7 @@ export class Chat extends DurableObject {
       const quiz = await store.getQuiz(val);
       if (!quiz) return answer("Test o'chirilgan", true);
       await answer();
+      if (this.origin && this.chatId > 0) return this.sheetIntro(quiz, uid, msgId);
       return this.startSheet(quiz, uid, cq.from, msgId);
     }
     if (kind === "exd") {
@@ -3318,12 +3343,16 @@ export class Chat extends DurableObject {
     const n = quizQuestions(quiz).length;
     let text = `${quiz.mode === "exam" ? "📝" : "📄"} <b>${esc(quiz.title)}</b>\n` + (quiz.description ? `<i>${esc(quiz.description)}</i>\n` : "") +
       `\n🧩 ${MODES[quiz.mode]}\n🖊 ${n} ta savol\n${timeLine(quiz)}\n\n`;
-    text += quiz.mode === "exam"
+    const win = this.origin && this.chatId > 0;
+    if (win) text += "📌 Test alohida oynada ochiladi: hamma savol bitta sahifada.\n📌 Oynani yopib qo'ysangiz ham javoblar saqlanadi, shu tugma bilan davom etasiz." +
+      (quiz.mode === "exam" ? "\n📌 Imtihonni <b>faqat bir marta</b> topshirasiz." : "");
+    else text += quiz.mode === "exam"
       ? "📌 Savollar bittalab ko'rsatiladi, orqaga qaytib javobni o'zgartirish mumkin.\n📌 Imtihonni <b>faqat bir marta</b> topshirasiz.\n📌 Oxirida faqat ballingiz ko'rinadi."
       : "📌 Barcha savollar sahifalarda, javoblarni istalgan tartibda belgilaysiz.\n📌 Oxirida natija va xatolaringiz ko'rsatiladi.";
     text += quiz.timer ? "\n📌 Vaqt tugasa, test o'zi yakunlanadi." : "";
     text += "\n\nTayyor bo'lsangiz, boshlang 👇";
-    const reply_markup = kb([[btn("▶️ Boshlash", `shs:${quiz.id}`)]]);
+    const going = win && (await this.st.get("sheet"))?.qid === quiz.id;
+    const reply_markup = kb([[win ? this.appBtn(going ? "▶️ Davom etish" : "▶️ Testni ochish", `q=${quiz.id}`) : btn("▶️ Boshlash", `shs:${quiz.id}`)]]);
     return editId ? this.edit(editId, text, { reply_markup }) : this.send(text, { reply_markup });
   }
   async startSheet(quiz, uid, from, msgId) {
@@ -3383,10 +3412,19 @@ export class Chat extends DurableObject {
     await answer();
     return this.edit(sh.msgId, this.sheetText(sh), { reply_markup: this.sheetKb(sh) });
   }
-  async finishSheet(sh, reason) {
-    await this.st.delete("sheet");
+  // Natija oynaga darrov qaytadi; bg — botga boradigan xabarlar orqa fonda yuboriladi
+  async finishSheet(sh, reason, bg) {
     const n = sh.questions.length;
     const ok = sh.ans.filter((a, i) => a === sh.questions[i].correct).length;
+    const res = { ok, bad: sh.ans.filter((a, i) => a >= 0 && a !== sh.questions[i].correct).length, total: n, exam: sh.mode === "exam", locked: sh.mode === "exam" && !sh.reveal };
+    await this.st.delete("sheet");
+    if (sh.sid) await this.st.put("sheetLast", { sid: sh.sid, res });
+    const rest = this.sheetReport(sh, reason, ok, n, res);
+    if (!bg) { await rest; return res; }
+    this.ctx.waitUntil(rest.catch((e) => console.log("Natija xatosi", e?.stack || String(e))));
+    return res;
+  }
+  async sheetReport(sh, reason, ok, n) {
     const secs = ((sh.deadline ? Math.min(Date.now(), sh.deadline) : Date.now()) - sh.started) / 1000;
     const pct = Math.round(ok * 100 / Math.max(n, 1));
     const late = reason === "time" ? " (⌛ vaqt tugadi)" : "";
@@ -3414,6 +3452,118 @@ export class Chat extends DurableObject {
     if (ok < n) for (const t of sheetDetail(sh.title, row)) await this.send(t);
   }
 
+  // ---------- Alohida oynada ochiladigan test va ro'yxatlar ----------
+  // u — Telegram imzosi tekshirilgan foydalanuvchi; shaxsiy chat ID si uning ID siga teng
+  async app(u, act, b, origin) {
+    this.chatId = u.id;
+    this.from = u;
+    this.origin = origin;
+    await this.loadLang(u);
+    return { ...(await this.appAct(u.id, act, b)), lang: this.lang };
+  }
+  async appAct(uid, act, b) {
+    if (act === "save" || act === "finish") return this.appSave(b, act === "finish");
+    if (await this.st.get("banned")) return { err: "ban" };
+    if (!(await this.isMember(uid))) return { err: "join" };
+    const store = this.store();
+    if (act === "list") {
+      const aid = +((await store.getSetting("authorId")) || 0), cat = b.v === "cat", owner = cat ? aid : uid;
+      const author = this.isAuthor(this.from);
+      const rows = owner ? await store.appList(owner, cat) : [];
+      return { v: cat ? "cat" : "my", author, timers: TIMERS, totals: TOTALS, items: rows.map((r) => this.appItem(r, owner === uid, author)) };
+    }
+    if (act === "del") {
+      const ids = (Array.isArray(b.ids) ? b.ids : []).filter((x) => typeof x === "string").slice(0, 5000);
+      const res = await store.deleteQuizzes(ids, uid);
+      if (this.env.TESTS_CHANNEL && res.posts.length) this.ctx.waitUntil((async () => {
+        for (let i = 0; i < res.posts.length; i += 100)
+          await this.tgx("deleteMessages", { chat_id: this.env.TESTS_CHANNEL, message_ids: res.posts.slice(i, i + 100) });
+      })());
+      return { n: res.n };
+    }
+    const quiz = await store.getQuiz(String((act === "open" ? b.q : b.id) || ""));
+    if (!quiz) return { err: "nf" };
+    if (act === "edit") {
+      if (quiz.owner !== uid) return { err: "nf" };
+      const title = String(b.title || "").trim().slice(0, 100), description = String(b.descr || "").trim().slice(0, 300);
+      if (!title) return { err: "name" };
+      if (!this.isAuthor(this.from)) {
+        if (findLink([title, description])) return { err: "link" };
+        if (badWord([title, description])) return { err: "word" };
+      }
+      const mode = MODES[b.mode] ? b.mode : "quiz", list = mode === "quiz" ? TIMERS : TOTALS;
+      const same = isSheet(quiz) === isSheet({ mode });
+      const timer = b.timer === 0 || list.includes(b.timer) || (same && b.timer === quiz.timer) ? b.timer : same ? quiz.timer : mode === "quiz" ? 30 : 3600;
+      const e = { title, description, timer, mode, shuffle: SHUFFLE[b.shuffle] ? b.shuffle : "all" };
+      await store.saveSettings(quiz.id, uid, e);
+      return { item: this.appItem({ ...quiz, ...e, count: quiz.questions?.length || quiz.count, took: await store.takers(quiz.id) }, true, this.isAuthor(this.from)) };
+    }
+    if (act === "show") { await this.showCard(quiz, uid); return { ok: 1 }; }
+    if (quiz.status === "pending" && String(uid) !== String(await store.getSetting("authorId"))) return { err: "pend" };
+    if (act === "run") {
+      await this.prepareSession(quiz, uid, "private");
+      return { ok: 1 };
+    }
+    if (act === "open") return this.appOpen(quiz, uid);
+    return { err: "server" };
+  }
+  appItem(r, own, author) {
+    return { id: r.id, title: r.title, n: r.count, mode: r.mode || "quiz", timer: r.timer || 0, shuffle: SHUFFLE[r.shuffle] ? r.shuffle : "all", descr: r.description || "",
+      own, ...(own ? { took: r.took || 0, live: !!(author ? r.public : r.chanMsg), wait: r.status === "pending" } : {}) };
+  }
+  async appOpen(quiz, uid) {
+    const sess = await this.st.get("sess");
+    if (sess && !((sess.phase === "ready" || sess.phase === "paused") && Date.now() - (sess.pausedAt || sess.created) > 30 * 60e3)) return { err: "busy" };
+    let sh = await this.st.get("sheet");
+    if (sh?.deadline && Date.now() > sh.deadline + APP_GRACE) {
+      const res = await this.finishSheet(sh, "time", true);
+      if (sh.qid === quiz.id) return { done: res };
+      sh = null;
+    }
+    if (sh && sh.qid !== quiz.id) return { other: { id: sh.qid, title: sh.title } };
+    if (!sh) {
+      if (quiz.mode === "exam") {
+        const ex = await this.store().getExam(quiz.id, uid);
+        if (ex) return { done: { ok: ex.ok, bad: ex.answers.filter((a, i) => a >= 0 && a !== ex.questions[i].correct).length, total: ex.total, exam: true, locked: !quiz.reveal } };
+      }
+      const questions = prepare(quizQuestions(quiz), quiz.shuffle || "all");
+      if (!questions.length) return { err: "nf" };
+      // Viktorina turidagi test ham oynada yechilishi mumkin: umumiy vaqt = savolga vaqt × savollar soni
+      const secs = isSheet(quiz) ? quiz.timer : quiz.timer * questions.length;
+      sh = { sid: newId(), qid: quiz.id, title: quiz.title, mode: quiz.mode === "exam" ? "exam" : "page", uid, questions, ans: questions.map(() => -1), page: 0,
+        name: [this.from.first_name, this.from.last_name].filter(Boolean).join(" ") || "Foydalanuvchi", started: Date.now(), deadline: secs ? Date.now() + secs * 1000 : 0, win: true, reveal: !!quiz.reveal };
+      await this.st.put("chatId", this.chatId);
+      await this.st.put("sheet", sh);
+    } else if (!sh.win) {
+      // Chatda boshlangan test oynaga ko'chirildi: chatdagi eski varaq yopiladi
+      if (sh.msgId) await this.edit(sh.msgId, `📄 <b>${esc(sh.title)}</b> — endi alohida oynada davom etadi.`, { reply_markup: kb([]) });
+      sh = { ...sh, sid: newId(), win: true, msgId: null };
+      await this.st.put("sheet", sh);
+    }
+    if (sh.deadline) {
+      const a = await this.st.getAlarm();
+      if (!a || a > sh.deadline + APP_GRACE) await this.st.setAlarm(sh.deadline + APP_GRACE);
+    }
+    // To'g'ri javob va izohlar sahifaga yuborilmaydi
+    return { sid: sh.sid, uid, title: sh.title, ans: sh.ans, left: sh.deadline ? sh.deadline - Date.now() : null, exam: sh.mode === "exam",
+      qs: sh.questions.map((q) => ({ q: q.q, o: q.opts, ...(q.img ? { img: 1 } : {}) })) };
+  }
+  async appSave(b, end) {
+    const sh = await this.st.get("sheet");
+    if (!sh || !sh.sid || sh.sid !== b.sid) {
+      const last = await this.st.get("sheetLast");
+      return last && last.sid === b.sid ? { done: last.res } : { err: "gone" };
+    }
+    const late = sh.deadline && Date.now() > sh.deadline + APP_GRACE;
+    if (!late && Array.isArray(b.ans)) sh.ans = sh.questions.map((q, i) => (Number.isInteger(b.ans[i]) && b.ans[i] >= 0 && b.ans[i] < q.opts.length ? b.ans[i] : -1));
+    if (late || end) return { done: await this.finishSheet(sh, late || (sh.deadline && Date.now() >= sh.deadline) ? "time" : "user", true) };
+    await this.st.put("sheet", sh);
+    return { left: sh.deadline ? sh.deadline - Date.now() : null };
+  }
+  async appImage(sid, k) {
+    const sh = await this.st.get("sheet");
+    return (sh && sh.sid === sid && sh.questions[k]?.img) || null;
+  }
   // ---------- Test sessiyasi ----------
   async prepareSession(quiz, userId, chatType, { record = true, review = false } = {}) {
     if (isSheet(quiz)) {
@@ -3497,22 +3647,31 @@ export class Chat extends DurableObject {
   async alarm() {
     const cp = await this.st.get("cpost");
     if (cp) return this.cpostTick(cp);
+    await this.alarmTick();
+    // Chatdagi test taymeri varaq muddatini surib yuborgan bo'lsa — qayta qo'yamiz
+    const sh = await this.st.get("sheet");
+    if (sh?.deadline && !(await this.st.getAlarm())) await this.st.setAlarm(Math.max(Date.now() + 1000, sh.deadline + (sh.win ? APP_GRACE : 0)));
+  }
+  async alarmTick() {
     this.chatId = await this.st.get("chatId");
     await this.loadLang();
     // Saqlangan fayl muddati tugagan bo'lsa — o'chiramiz
     const src = await this.st.get("src");
     if (src && src.exp <= Date.now()) await this.st.delete("src");
     const sh = await this.st.get("sheet");
+    const running = (await this.st.get("sess"))?.phase === "run"; // chatda test ketayotgan bo'lsa, varaq uni to'xtatib qo'ymaydi
     if (sh) {
       const srcAt = src && src.exp > Date.now() ? src.exp + 1000 : 0;
-      if (sh.deadline && Date.now() >= sh.deadline - 1000) {
+      const due = sh.deadline && sh.deadline + (sh.win ? APP_GRACE : 0);
+      if (due && Date.now() >= due - 1000) {
         await this.finishSheet(sh, "time");
-        if (srcAt) await this.st.setAlarm(srcAt);
-        return;
+        if (!running) { if (srcAt) await this.st.setAlarm(srcAt); return; }
       }
-      const next = [sh.deadline, srcAt].filter(Boolean);
+      if (!running) {
+      const next = [due, srcAt].filter(Boolean);
       if (next.length) await this.st.setAlarm(Math.min(...next));
       return;
+      }
     }
     const sess = await this.st.get("sess");
     if (!sess || sess.phase !== "run") {
@@ -3609,8 +3768,8 @@ export class Chat extends DurableObject {
     this.chatId ??= await this.st.get("chatId");
     if (!this.lang) await this.loadLang();
     const sh = await this.st.get("sheet");
-    if (sh) return this.finishSheet(sh, "user");
     const sess = await this.st.get("sess");
+    if (sh && !sess) return this.finishSheet(sh, "user");
     if (!sess) return this.send("Hozir test ketmayapti.");
     if (sess.isGroup && userId !== sess.starter) {
       const m = await this.tgx("getChatMember", { chat_id: this.chatId, user_id: userId });
@@ -3990,7 +4149,45 @@ export class Caster extends DurableObject {
 }
 
 // ---------------- Kirish nuqtasi ----------------
-async function route(update, env) {
+const hmac = async (key, msg) => {
+  const enc = new TextEncoder(), k = await crypto.subtle.importKey("raw", typeof key === "string" ? enc.encode(key) : key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, enc.encode(msg)));
+};
+const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+const imgToken = async (env, uid, sid) => hex(await hmac("img:" + env.BOT_TOKEN, `${uid}:${sid}`)).slice(0, 32);
+// Telegram imzosini tekshirish: sahifani haqiqatan shu foydalanuvchi shu bot orqali ochganini bildiradi
+export async function appUser(env, init) {
+  const p = new URLSearchParams(typeof init === "string" ? init : ""), hash = p.get("hash");
+  if (!hash) return null;
+  p.delete("hash");
+  const check = [...p].map(([k, v]) => `${k}=${v}`).sort().join("\n");
+  if (hex(await hmac(await hmac("WebAppData", env.BOT_TOKEN), check)) !== hash || Date.now() / 1000 - +p.get("auth_date") > 86400) return null;
+  try { const u = JSON.parse(p.get("user")); return Number.isInteger(u?.id) && u.id > 0 ? u : null; } catch { return null; }
+}
+const APP_ACTS = ["open", "save", "finish", "list", "edit", "del", "show", "run"];
+async function appApi(req, env, url) {
+  const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  const chat = (id) => env.CHAT.get(env.CHAT.idFromName(String(id)));
+  try {
+    if (url.pathname === "/img") {
+      const g = (k) => url.searchParams.get(k) || "";
+      if (g("t") !== (await imgToken(env, g("u"), g("s")))) return json({}, 403);
+      const file = await chat(g("u")).appImage(g("s"), +g("k"));
+      const f = file && (await tg(env, "getFile", { file_id: file }));
+      if (!f?.ok) return json({}, 404);
+      const r = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${f.result.file_path}`);
+      return new Response(r.body, { status: r.status, headers: { "content-type": "image/jpeg", "cache-control": "private, max-age=3600" } });
+    }
+    const act = url.pathname.slice(5);
+    if (req.method !== "POST" || !APP_ACTS.includes(act)) return json({ err: "server" }, 404);
+    const b = await req.json(), u = await appUser(env, b.init);
+    if (!u) return json({ err: "auth" }, 403);
+    const r = await chat(u.id).app({ id: u.id, username: u.username, first_name: u.first_name, last_name: u.last_name, language_code: u.language_code }, act, { ...b, init: undefined }, url.origin);
+    return json(r.sid ? { ...r, tok: await imgToken(env, u.id, r.sid) } : r);
+  } catch (e) { console.log("Oyna xatosi", e?.stack || String(e)); return json({ err: "server" }, 500); }
+}
+
+async function route(update, env, origin) {
   const chatStub = (id) => env.CHAT.get(env.CHAT.idFromName(String(id)));
   if (update.inline_query) return onInline(update.inline_query, env);
   if (update.poll_answer) {
@@ -4000,7 +4197,7 @@ async function route(update, env) {
     return;
   }
   const chatId = update.message?.chat.id ?? update.callback_query?.message?.chat.id;
-  if (chatId != null) await chatStub(chatId).handle(update, chatId);
+  if (chatId != null) await chatStub(chatId).handle(update, chatId, origin);
 }
 
 export default {
@@ -4038,9 +4235,11 @@ export default {
       if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== (await webhookSecret(env)))
         return new Response("forbidden", { status: 403 });
       const update = await req.json();
-      ctx.waitUntil(route(update, env).catch((e) => console.log("Xato", e)));
+      ctx.waitUntil(route(update, env, url.origin).catch((e) => console.log("Xato", e)));
       return new Response("ok");
     }
+    if (url.pathname === "/app") return new Response(APP_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
+    if (url.pathname.startsWith("/api/") || url.pathname === "/img") return appApi(req, env, url);
     return new Response("LingoUP bot ishlayapti ✅", { headers: { "content-type": "text/plain; charset=utf-8" } });
   },
 };

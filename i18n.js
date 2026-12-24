@@ -31,6 +31,11 @@ const EXACT = {
   "📘 Test fayli qanday bo'lishi kerak": ["📘 Каким должен быть файл теста", "📘 How to format a quiz file", "📘 Test dosyası nasıl olmalı"],
   "📦 Hammasini yuborish": ["📦 Отправить все", "📦 Send all", "📦 Hepsini gönder"],
   "📣 Reklama berish": ["📣 Реклама", "📣 Advertise", "📣 Reklam ver"],
+  "📚 Ro'yxatni ochish": ["📚 Открыть список", "📚 Open the list", "📚 Listeyi aç"],
+  "🗂 Ro'yxatni ochish": ["🗂 Открыть список", "🗂 Open the list", "🗂 Listeyi aç"],
+  "💬 Chatda ko'rish": ["💬 Показать в чате", "💬 Show in the chat", "💬 Sohbette göster"],
+  "📄 Oynada yechish (hamma savol birga)": ["📄 Решать в окне (все вопросы сразу)", "📄 Take it in a window (all questions)", "📄 Pencerede çöz (tüm sorular)"],
+  "▶️ Testni ochish": ["▶️ Открыть тест", "▶️ Open the test", "▶️ Testi aç"],
   "🗂 Muallif testlari": ["🗂 Тесты автора", "🗂 Author's quizzes", "🗂 Yazarın testleri"],
   "⚙️ Sozlamalar": ["⚙️ Настройки", "⚙️ Settings", "⚙️ Ayarlar"],
   "🌐 Til": ["🌐 Язык", "🌐 Language", "🌐 Dil"],
@@ -152,6 +157,14 @@ const EXACT = {
 
 // ---- Matn ichidagi bo'laklar (uzunlari birinchi) ----
 const LIT = [
+  ["Ro'yxat alohida oynada ochiladi: testni nomi bo'yicha topib, shu yerda yechasiz 👇", "Список откроется в отдельном окне: найдите тест по названию и решайте там же 👇", "The list opens in its own window: find a quiz by title and take it there 👇", "Liste ayrı pencerede açılır: testi adına göre bulup orada çözün 👇"],
+  ["Ro'yxat alohida oynada ochiladi: qidirish, yechish, tahrirlash va bir nechtasini belgilab o'chirish shu yerda 👇", "Список откроется в отдельном окне: там можно искать, решать, изменять и удалять сразу несколько тестов 👇", "The list opens in its own window: search, take, edit, or select several to delete 👇", "Liste ayrı pencerede açılır: arama, çözme, düzenleme ve toplu silme orada 👇"],
+  ["📌 Test alohida oynada ochiladi: hamma savol bitta sahifada.", "📌 Тест откроется в отдельном окне: все вопросы на одной странице.", "📌 The test opens in its own window with all questions on one page.", "📌 Test ayrı pencerede açılır: tüm sorular tek sayfada."],
+  ["📌 Oynani yopib qo'ysangiz ham javoblar saqlanadi, shu tugma bilan davom etasiz.", "📌 Если закроете окно, ответы сохранятся; продолжить можно этой же кнопкой.", "📌 If you close the window, your answers are kept; continue with the same button.", "📌 Pencereyi kapatsanız da cevaplar saklanır; aynı düğmeyle devam edersiniz."],
+  ["📌 Imtihonni <b>faqat bir marta</b> topshirasiz.", "📌 Экзамен сдаётся <b>только один раз</b>.", "📌 You can take the exam <b>only once</b>.", "📌 Sınava <b>yalnızca bir kez</b> girebilirsiniz."],
+  ["📌 Vaqt tugasa, test o'zi yakunlanadi.", "📌 Когда время выйдет, тест завершится сам.", "📌 When time runs out, the test finishes by itself.", "📌 Süre bitince test kendiliğinden sona erer."],
+  ["Tayyor bo'lsangiz, boshlang 👇", "Когда будете готовы, начинайте 👇", "Start when you're ready 👇", "Hazırsanız başlayın 👇"],
+  [" — endi alohida oynada davom etadi.", " — продолжается в отдельном окне.", " — continues in its own window.", " — ayrı pencerede devam ediyor."],
   // /start rasmi ostidagi matn
   ["📚 <b>LingoUP bot</b> — faylingizni testga aylantiradi!", "📚 <b>LingoUP bot</b> — превращает ваш файл в тест!", "📚 <b>LingoUP bot</b> — turns your file into a quiz!", "📚 <b>LingoUP bot</b> — dosyanızı teste dönüştürür!"],
   ["📎 <b>Fayl yuboring</b> — PDF, Word, Excel yoki .txt", "📎 <b>Отправьте файл</b> — PDF, Word, Excel или .txt", "📎 <b>Send a file</b> — PDF, Word, Excel or .txt", "📎 <b>Dosya gönderin</b> — PDF, Word, Excel veya .txt"],
