@@ -5,6 +5,7 @@ import { parseFile, parseText } from "./parse.js";
 import { omrLayout, omrScan, omrHomography, toGray, gradeAnswers, answerSheetPdf, questionsPdf, resultsCsv, LETTERS } from "./omr.js";
 import { decodeJpeg } from "./jpeg.js";
 import { START_IMG, START_IMG_VER } from "./start_img.js";
+import { GUIDE_PDF, GUIDE_VER } from "./guide_pdf.js";
 import { tr, trMarkup, fromButton, LANGS, detectLang, trCommands } from "./i18n.js";
 
 const MAX_FILE = 20 * 1024 * 1024;
@@ -837,10 +838,14 @@ export class Chat extends DurableObject {
       [btn(`🗂 Namuna fayllar (${n})`, "g:smp")]]);
     return editId ? this.edit(editId, text, { reply_markup }) : this.send(text, { reply_markup });
   }
+  // Bot kodidagi yo'riqnoma hali joylanmaganmi? (muallif o'zi almashtirsa yoki o'chirsa — uning tanlovi saqlanadi)
+  async guidePending() {
+    return (await this.store().getSetting("guideVer")) !== GUIDE_VER;
+  }
   // Muallif uchun: yo'riqnoma bo'limi (yuklab olish + almashtirish + o'chirish)
   async guideAdmin(kind, editId) {
     const key = kind === "fmt" ? "fguide" : "guide";
-    const fid = await this.store().getSetting(key);
+    const fid = (await this.store().getSetting(key)) || (key === "guide" && (await this.guidePending()));
     const name = kind === "fmt" ? "📘 <b>Test fayli qanday bo'lishi kerak</b>" : "📖 <b>Bot yo'riqnomasi</b>";
     await this.st.put("awaitMat", key);
     const text = `${name}\n\nHolati: ${fid ? "✅ yuklangan" : "❌ hali yuklanmagan"}\n\n` +
@@ -854,11 +859,24 @@ export class Chat extends DurableObject {
   }
   async sendGuide(kind = "bot") {
     const key = kind === "fmt" ? "fguide" : "guide";
-    const fid = await this.store().getSetting(key);
-    if (!fid) return this.send("📖 Bu yo'riqnoma hali yuklanmagan. Savollar bo'lsa, muallifga yozing: /author");
+    const store = this.store();
+    const pending = key === "guide" && (await this.guidePending());
+    const fid = await store.getSetting(key);
+    if (!fid && !pending) return this.send("📖 Bu yo'riqnoma hali yuklanmagan. Savollar bo'lsa, muallifga yozing: /author");
     const head = kind === "fmt" ? "📘 <b>Test fayli qanday bo'lishi kerak</b>" : "📖 <b>LingoUP bot — foydalanish yo'riqnomasi</b>";
-    return this.tgx("sendDocument", { chat_id: this.chatId, document: fid,
-      caption: head + "\n\nSavollar bo'lsa " + esc(authorOf(this.env)) + " bilan bog'laning.", parse_mode: "HTML" });
+    const caption = head + "\n\nSavollar bo'lsa " + esc(authorOf(this.env)) + " bilan bog'laning.";
+    if (pending) {
+      // Birinchi marta fayl o'zi yuklanadi, keyin file_id orqali tez yuboriladi
+      const bytes = Uint8Array.from(atob(GUIDE_PDF), (c) => c.charCodeAt(0));
+      const r = await this.sendFile(bytes, "LingoUP bot - yoriqnoma.pdf", this.T(caption), "application/pdf");
+      if (r.ok && r.result?.document) {
+        await store.setSetting("guide", r.result.document.file_id);
+        await store.setSetting("guideVer", GUIDE_VER);
+        return r;
+      }
+      if (!fid) return this.send("❗ Faylni yuborib bo'lmadi. Birozdan keyin qayta urinib ko'ring.");
+    }
+    return this.tgx("sendDocument", { chat_id: this.chatId, document: fid, caption, parse_mode: "HTML" });
   }
   async samplesMenu(editId) {
     const list = await this.samples();
@@ -883,7 +901,7 @@ export class Chat extends DurableObject {
   // Muallif: materiallarni boshqarish
   async materialsMenu(editId) {
     const store = this.store();
-    const g = await store.getSetting("guide"), f = await store.getSetting("fguide");
+    const g = (await store.getSetting("guide")) || (await this.guidePending()), f = await store.getSetting("fguide");
     const list = await this.samples();
     const text = "📚 <b>Materiallar boshqaruvi</b>\n\n" +
       `📖 Bot yo'riqnomasi: ${g ? "✅ yuklangan" : "❌ yo'q"}\n📘 Test fayli yo'riqnomasi: ${f ? "✅ yuklangan" : "❌ yo'q"}\n🗂 Namuna fayllar: ${list.length} ta\n\n` +
@@ -903,6 +921,7 @@ export class Chat extends DurableObject {
     if (mode === "guide" || mode === "fguide") {
       await this.st.delete("awaitMat");
       await store.setSetting(mode, doc.file_id);
+      if (mode === "guide") await store.setSetting("guideVer", GUIDE_VER);
       await this.send(mode === "guide" ? "✅ Bot yo'riqnomasi yangilandi. Eskisi o'chirildi." : "✅ Test fayli yo'riqnomasi yangilandi. Eskisi o'chirildi.");
       return this.guideAdmin(mode === "guide" ? "bot" : "fmt");
     }
@@ -933,6 +952,21 @@ export class Chat extends DurableObject {
     const a = authorOf(this.env);
     return this.send(`👨‍🏫 Bot muallifi: <b>${esc(a)}</b>\n\nTaklif, savol yoki hamkorlik bo'yicha yozing 👇\n\n💬 <b>Bot orqali yozish</b> — xabaringiz muallifga shu bot orqali boradi, javob ham shu yerga keladi.`,
       { reply_markup: kb([[btn("💬 Bot orqali yozish", "sup:new")], [{ text: "✉️ Telegramda yozish", url: `https://t.me/${a.replace(/^@/, "")}` }]]) });
+  }
+  async downloadTg(fileId) {
+    const f = await this.tgx("getFile", { file_id: fileId });
+    if (!f.ok) throw new Error("Faylni olib bo'lmadi (20 MB dan katta bo'lishi mumkin)");
+    const r = await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${f.result.file_path}`);
+    if (!r.ok) throw new Error("Faylni yuklab bo'lmadi, qaytadan yuboring");
+    return new Uint8Array(await r.arrayBuffer());
+  }
+  async sendFile(bytes, filename, caption, type = "application/octet-stream") {
+    const fd = new FormData();
+    fd.append("chat_id", String(this.chatId));
+    if (caption) { fd.append("caption", caption); fd.append("parse_mode", "HTML"); }
+    fd.append("document", new Blob([bytes], { type }), filename);
+    const r = await fetch(`https://api.telegram.org/bot${this.env.BOT_TOKEN}/sendDocument`, { method: "POST", body: fd });
+    return r.json().catch(() => ({ ok: false }));
   }
   // ---------- Muallif bilan yozishma ----------
   async askSupport(editId) {
@@ -1299,7 +1333,7 @@ export class Chat extends DurableObject {
           await this.st.delete("edit");
           return this.send("❌ Bekor qilindi.");
         case "version":
-          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v12 (3 xil test turi)</b>");
+          return this.send("🛠 Bot versiyasi: <b>2026-12-24 · v13 (yangi yo'riqnoma)</b>");
         case "skip":
           if (isPrivate) return this.onSkip();
           return;
@@ -2210,6 +2244,7 @@ export class Chat extends DurableObject {
       }
       if (act === "del") {
         await store.setSetting(arg, "");
+        if (arg === "guide") await store.setSetting("guideVer", GUIDE_VER);
         await answer("🗑 O'chirildi");
         return this.guideAdmin(arg === "fguide" ? "fmt" : "bot", msgId);
       }
